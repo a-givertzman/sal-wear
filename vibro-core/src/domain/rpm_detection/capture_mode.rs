@@ -35,6 +35,7 @@ where
     /// * `buf` - буфер истории децимированного сигнала.
     /// * `f` - исследуемая частота вращения.
     /// * `f_sample_dec` - децимированная частота вращения.
+    #[inline]
     pub fn goertzel(buf: &[f64], f: f64, f_sample_dec: FSampleDec<f64>) -> f64 {
         let f_sample = f_sample_dec.value();
         if buf.is_empty() || !f.is_finite() || !(f > 0.0 && f < f_sample / 2.0) || !(f_sample > 0.0) {
@@ -62,6 +63,7 @@ where
     ///
     /// Вычисляет суббинное смещение вершины параболы по трем точкам.
     /// Возвращает смещение относительно центральной точки (y2) в диапазоне [-0.5, 0.5].
+    #[inline]
     pub fn parabolic_peak(y1: f64, y2: f64, y3: f64) -> f64 {
         // Знаменатель формулы: y1 - 2*y2 + y3
         let denominator = y1 - 2.0 * y2 + y3;
@@ -86,6 +88,7 @@ where
     /// * `f_sample_dec` - децимированная частота вращения.
     /// * `half_window` - полуширина окна поиска вокруг f_center.
     /// * `step` - количество шагов в ОДНУ сторону от центра окрестности `f_center` (всего точек на сетке будет: steps * 2 + 1).
+    #[inline]
     pub fn find_precise_frequency(
         &self,
         buf: &[f64],
