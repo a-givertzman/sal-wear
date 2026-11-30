@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::{cell::Cell, f64::consts::PI};
 use sal_core::dbg::Dbg;
 use function_name::named;
 use crate::{AngularCtx, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
@@ -10,6 +10,8 @@ use crate::{AngularCtx, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
 /// сетки фильтров Герцеля и параболической интерполяции.
 pub struct CaptureMode<Child> {
     child: Child,
+    amplitudes: Cell<Vec<f64>>,
+    frequencies: Cell<Vec<f64>>,
     dbg: Dbg,
 }
 
@@ -23,6 +25,8 @@ where
         let dbg = Dbg::new(parent, crate::me::<Self>());
         Self {
             child,
+            amplitudes: Cell::new(vec![]),
+            frequencies: Cell::new(vec![]),
             dbg,
         }
     }
@@ -83,6 +87,7 @@ where
     /// * `half_window` - полуширина окна поиска вокруг f_center.
     /// * `step` - количество шагов в ОДНУ сторону от центра окрестности `f_center` (всего точек на сетке будет: steps * 2 + 1).
     pub fn find_precise_frequency(
+        &self,
         buf: &[f64],
         f_center: f64,
         f_sample_dec: FSampleDec<f64>,
@@ -96,8 +101,16 @@ where
         let df = half_window / (steps as f64);
         // Аллоцируем массив под амплитуды на сетке
         let total_points = steps * 2 + 1;
-        let mut amplitudes = vec![0.0f64; total_points];
-        let mut frequencies = vec![0.0f64; total_points];
+        let mut amplitudes = self.amplitudes.take();
+        amplitudes.clear();
+        if total_points > amplitudes.capacity()  {
+            amplitudes.reserve(total_points);
+        }
+        let mut frequencies = self.frequencies.take();
+        frequencies.clear();
+        if total_points > frequencies.capacity()  {
+            frequencies.reserve(total_points);
+        }
         // 1. Сканируем сетку частот вокруг f_center
         for i in 0..total_points {
             let offset_idx = (i as f64) - (steps as f64);
@@ -116,7 +129,10 @@ where
         }
         // Если максимум оказался на самом краю сетки, мы не можем построить параболу по 3 точкам.
         if max_idx == 0 || max_idx == total_points - 1 {
-            return (frequencies[max_idx], amplitudes[max_idx]);
+            let result =  (frequencies[max_idx], amplitudes[max_idx]);
+            self.amplitudes.set(amplitudes);
+            self.frequencies.set(frequencies);
+            return result
         }
         // 3. Параболическая интерполяция по трем точкам вокруг максимума
         let y1 = amplitudes[max_idx - 1];
@@ -125,6 +141,8 @@ where
         let d = Self::parabolic_peak(y1, y2, y3);
         // Итоговая точная частота
         let f_precise = frequencies[max_idx] + d * df;
+        self.amplitudes.set(amplitudes);
+        self.frequencies.set(frequencies);
         (f_precise, max_amp)
     }
 }
@@ -160,7 +178,7 @@ where
             let cap = &mut ctx.rpm_detection.capture_mode;
             let buf = cap.signal_buffer.make_contiguous();
             // Запуск поиска по сетке на основе децимированного буфера истории сигнала
-            let (f_precise, max_amp) = Self::find_precise_frequency(
+            let (f_precise, max_amp) = self.find_precise_frequency(
                 buf, 
                 ctx.raw_rpm / 60.0, // Базовая частота вращения (Гц) из RPM
                 ctx.rpm_detection.decimation.f_sample_dec, 
