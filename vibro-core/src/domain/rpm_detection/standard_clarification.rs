@@ -6,10 +6,10 @@ use crate::{AngularCtx, Eval, err};
 ///
 /// Оценивает отклонение δ = (1/2π)·d/dt arg(y[n]) огибающей после ФНЧ,
 /// усреднённое на окне длиной в целое число оборотов вала, и вычисляет
-/// точную частоту вращения f_precise = f_het + δ.
+/// точную частоту вращения f_het = f_het + δ.
 ///
 /// Разомкнутая коррекция f_het (опционально): доля δ переносится в
-/// `capture_mode.f_precise`, которую гетеродин читает на старте следующего
+/// `capture_mode.f_het`, которую гетеродин читает на старте следующего
 /// чанка. Обратной связи в тракт фазы нет — тождество шага 3.4 точно
 /// при любом f_het, коррекция лишь удерживает δ около нуля внутри полосы B.
 ///
@@ -50,7 +50,7 @@ where
         if ctx.err.is_some() {
             return ctx.pass_err(&self.dbg, "eval");
         }
-        let f_het = *ctx.rpm_detection.capture_mode.f_precise
+        let f_het = *ctx.rpm_detection.complex_local_oscillator.f_het
             .get_or_insert_with(|| ctx.raw_rpm / 60.0);
         let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec.value();
         if !f_het.is_finite() || f_het <= 0.0 || !f_sample_dec.is_finite() || f_sample_dec <= 0.0 {
@@ -59,13 +59,16 @@ where
         }
         let track_valid = ctx.rpm_detection.validity_detector.valid;
         let fr = &mut ctx.rpm_detection.standard_clarification;
+        if fr.prev_track_valid && !track_valid {
+            fr.reset();
+        }
+        fr.prev_track_valid = track_valid;
         // Длина окна усреднения — целое число периодов оборота вала
         let window_len = fr.window_len_samples(f_sample_dec, f_het);
         for y in ctx.rpm_detection.lpf_tracking_band.filtered_signal.iter() {
             if let Some(_) = fr.update(y, window_len, f_sample_dec, f_het) {
-                let saturated = fr.delta_hz.abs() >= fr.f_cutoff;
-                if fr.apply_correction && track_valid && !saturated {
-                    ctx.rpm_detection.capture_mode.f_precise =
+                if fr.apply_correction && track_valid && !fr.delta_saturated {
+                    ctx.rpm_detection.capture_mode.f_het =
                         Some(f_het + fr.correction_gain * fr.delta_hz);
                 }
             }

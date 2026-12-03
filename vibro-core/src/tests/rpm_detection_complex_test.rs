@@ -44,10 +44,11 @@
 //!    можно однозначно приписать испытуемому фактору.
 #[cfg(test)]
 mod full_pipeline {
-    use std::sync::Arc;
+    use std::{f64::consts::{PI, TAU}, sync::Arc};
 
     use chrono::Utc;
-    use sal_core::dbg::Dbg;
+    use debugging::session::debug_session::{DebugSession, LogLevel};
+use sal_core::dbg::Dbg;
     use crate::{
         AngularCtx, CaptureMode, ComplexLocalOscillator, Decimation, Eval, FSample, Frame, InstantShaftPhase, LPFTrackingBand, Phases, StandardClarification, TrackState, ValidityDetector, tests::{Frequency, Udp}
     };
@@ -139,6 +140,19 @@ mod full_pipeline {
         ctx.push_chunk(&frame);
     }
 
+    /// МНК-прямая phi ≈ a + b·n по облаку точек: возвращает (a, b, σ остатков, рад).
+    /// Для фазы вала на постоянных оборотах b = 2π·f/f_sample_dec — эталон для проверки.
+    fn fit_line(samples: &[(f64, f64)]) -> (f64, f64, f64) {
+        let m = samples.len() as f64;
+        assert!(m > 10.0, "слишком мало точек для МНК: {m}");
+        let (sn, sp, snn, snp) = samples.iter().fold((0.0, 0.0, 0.0, 0.0),
+            |(sn, sp, snn, snp), &(x, p)| (sn + x, sp + p, snn + x * x, snp + x * p));
+        let b = (m * snp - sn * sp) / (m * snn - sn * sn);
+        let a = (sp - b * sn) / m;
+        let sigma = (samples.iter().map(|&(x, p)| (p - a - b * x).powi(2)).sum::<f64>() / m).sqrt();
+        (a, b, sigma)
+    }
+    
     /// Собирает вычислительный контекст.
     ///
     /// Ключевые настройки:
@@ -197,9 +211,9 @@ mod full_pipeline {
         let d = &ctx.rpm_detection;
         log::debug!("valid {} | f_het {:8.4} | δ {:+7.4} | f_prec {:?} | amp_max {:6.2}",
             d.validity_detector.valid,
-            d.capture_mode.f_precise.unwrap_or(f64::NAN),
+            d.capture_mode.f_het.unwrap_or(f64::NAN),
             d.standard_clarification.delta_hz,
-            d.standard_clarification.f_precise_hz,
+            d.standard_clarification.f_het_hz,
             d.lpf_tracking_band.amplitude.iter().cloned().fold(0.0, f64::max),
         );
         assert!(ctx.err.is_none(), "ошибка тракта: {:?}", ctx.err);
@@ -236,12 +250,12 @@ mod full_pipeline {
         // Захват сработал и нашёл истину вопреки вранью сети (50.0 вместо 50.3):
         // сетка Герцеля ±5 Гц вокруг сетевого значения накрывает истину
         assert!(ctx.rpm_detection.capture_mode.is_updated, "Захват не сработал");
-        let f_captured = ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_captured = ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_captured - F_TRUE).abs() < 0.1,
             "Захват: {}, истина {}", f_captured, F_TRUE);
         // `Штатное уточнение` меряет ВСЕГДА, даже в аварийном режиме: f_het + δ ≈ истина
         // уже на слабом сигнале (коррекция при этом заблокирована — и правильно)
-        let f_prec = ctx.rpm_detection.standard_clarification.f_precise_hz.unwrap();
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f_prec - F_TRUE).abs() < 0.05,
             "уточнение в фазе захвата: {}, истина {}", f_prec, F_TRUE);
 
@@ -254,18 +268,27 @@ mod full_pipeline {
         assert!(ctx.rpm_detection.validity_detector.valid);
         assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
         // В штатном режиме захват МОЛЧИТ: он гейтится состоянием Acquisition,
-        // а не флагом valid — краткие провалы не должны перезаписывать f_precise
+        // а не флагом valid — краткие провалы не должны перезаписывать f_het
         assert!(!ctx.rpm_detection.capture_mode.is_updated, "Захват должен молчать в штатном режиме");
         // Уточнённая частота в допуске ±0.02 Гц
-        let f_prec = ctx.rpm_detection.standard_clarification.f_precise_hz.unwrap();
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f_prec - F_TRUE).abs() < 0.02,
-            "f_precise = {}, истина {}", f_prec, F_TRUE);
+            "f_het = {}, истина {}", f_prec, F_TRUE);
         // Разомкнутая коррекция (gain = 0.25 за окно) стянула сам гетеродин
         // к истине, а δ → 0: вектор огибающей почти не вращается — петля сошлась
-        let f_het = ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_het - F_TRUE).abs() < 0.02,
             "гетеродин после коррекции: {}, истина {}", f_het, F_TRUE);
         assert!(ctx.rpm_detection.standard_clarification.delta_hz.abs() < 0.02);
+        let ph = &ctx.rpm_detection.instant_shaft_phase.shaft_phase_unwrapped;
+        let start = ph.len().saturating_sub(24);
+        let pts: Vec<(f64, f64)> = ph[start..].iter().enumerate()
+            .filter_map(|(i, p)| if let crate::PhaseStatus::Valid(v) = p { Some((i as f64, *v)) } else { None })
+            .collect();
+        let (_, b, _) = fit_line(&pts);
+        let b_true = std::f64::consts::TAU * F_TRUE / 1000.0;
+        assert!((b - b_true).abs() < 0.01,
+            "наклон фазы в тесте 1: {b:.5}, эталон {b_true:.5}");
     }
 
     /// ## Тест 2: Потеря сигнала → Acquisition → самовосстановление.
@@ -291,7 +314,7 @@ mod full_pipeline {
         }
         assert!(ctx.rpm_detection.validity_detector.valid);
         // Запоминаем настройку гетеродина — эталон для проверки «не испорчена»
-        let f_het_before = ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_het_before = ctx.rpm_detection.capture_mode.f_het.unwrap();
 
         // === Долгий провал 1X: 45 чанков тишины ===
         // 45 > 40 (окно истории): буфер захвата полностью вымывается от сигнала.
@@ -307,16 +330,16 @@ mod full_pipeline {
         // Захват РАБОТАЛ каждый чанк тишины (state == Acquisition), но молчал:
         // гейт amp_now требует подтверждения пика текущим чанком, а там нули.
         // Без этого гейта захват «находил» бы затухающий хвост в буфере истории
-        // и перезаписывал f_precise мусором — тогда восстановление было бы
+        // и перезаписывал f_het мусором — тогда восстановление было бы
         // невозможно (истина оказалась бы вне полосы ФНЧ вокруг мусорного f_het)
         assert!(!ctx.rpm_detection.capture_mode.is_updated);
         // Частота гетеродина НЕ испорчена. Допуск ±0.1, а не бит-в-бит:
         // первые ~3 чанка провала valid ещё true (огибающая ФНЧ затухает медленно —
         // у фильтра есть память) и петля коррекции легитимно дорабатывает свои
         // последние честные шаги. «Не испорчен» ≠ «заморожен»
-        let f_after = ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_after = ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_after - f_het_before).abs() < 0.1,
-            "f_precise испорчен на провале: {f_after}, был {f_het_before}");
+            "f_het испорчен на провале: {f_after}, был {f_het_before}");
 
         // === Сигнал вернулся (scale ×2) — тракт восстанавливается сам ===
         // Гетеродин всю тишину крутился на сохранённой ~50.30: сигнал вернулся
@@ -327,7 +350,7 @@ mod full_pipeline {
         }
         assert!(ctx.rpm_detection.validity_detector.valid);
         assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
-        let f_prec = ctx.rpm_detection.standard_clarification.f_precise_hz.unwrap();
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f_prec - F_TRUE).abs() < 0.05,
             "после восстановления: {}, истина {}", f_prec, F_TRUE);
     }
@@ -338,7 +361,7 @@ mod full_pipeline {
     /// «срывается», а плавно деградирует (флаг невалидности), после чего
     /// выполняется повторный захват и слежение восстанавливается.
     ///
-    /// Физика сценария: гетеродин берёт частоту из `capture_mode.f_precise`,
+    /// Физика сценария: гетеродин берёт частоту из `capture_mode.f_het`,
     /// а не из сетевого RPM напрямую, поэтому на разгоне 180 Гц/с истина уходит
     /// из полосы ±3.5 Гц за ~20 мс (быстрее чанка). Огибающая обречена рухнуть —
     /// это не баг, а следствие фиксированной полосы (которая сознательно не
@@ -375,7 +398,7 @@ mod full_pipeline {
             ctx = run_chunk(&node, ctx, &mut udp, rpm_true, 2.0);
         }
         assert!(ctx.rpm_detection.validity_detector.valid, "не вышли на слежение при 600 RPM");
-        let f0 = ctx.rpm_detection.standard_clarification.f_precise_hz.unwrap();
+        let f0 = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f0 - RPM_START / 60.0).abs() < 0.15,
             "старт: {f0}, истина {}", RPM_START / 60.0);
 
@@ -409,11 +432,11 @@ mod full_pipeline {
         assert!(ctx.rpm_detection.validity_detector.valid, "не восстановился после форсажа");
         assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
         // Уточнённая частота сошлась к истине на верхней границе диапазона
-        let f1 = ctx.rpm_detection.standard_clarification.f_precise_hz.unwrap();
+        let f1 = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f1 - RPM_END / 60.0).abs() < 0.1,
             "после форсажа: {f1}, истина {}", RPM_END / 60.0);
         // И сам гетеродин перезахвачен на истину (коррекция убрала остаток δ)
-        let f_het = ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_het - RPM_END / 60.0).abs() < 0.1,
             "гетеродин после форсажа: {f_het}, истина {}", RPM_END / 60.0);
     }
@@ -526,14 +549,11 @@ mod full_pipeline {
         // σ остатков — фазовый шум тракта на отсчёт
         let m = samples.len() as f64;
         assert!(m > 100.0, "слишком мало валидных отсчётов для статистики: {m}");
-        let (sn, sp, snn, snp) = samples.iter().fold((0.0, 0.0, 0.0, 0.0),
-            |(sn, sp, snn, snp), &(x, p)| (sn + x, sp + p, snn + x * x, snp + x * p));
-        let b = (m * snp - sn * sp) / (m * snn - sn * sn);
-        let a = (sp - b * sn) / m;
-        let sigma_rad = (samples.iter()
-            .map(|&(x, p)| (p - a - b * x).powi(2))
-            .sum::<f64>() / m).sqrt();
+        let (_, b, sigma_rad) = fit_line(&samples);
         let sigma_deg = sigma_rad.to_degrees();
+        let b_true = std::f64::consts::TAU * F_TRUE / 1000.0;
+        assert!((b - b_true).abs() < 0.002,
+            "наклон фазы {b:.5}, эталон {b_true:.5} — фаза несет чужую частоту");
         log::debug!("шум −15 дБ: σ_φ = {sigma_deg:.2}° на отсчёт, валидных чанков {valid_chunks}/{NOISE_CHUNKS}");
         // Допуск: σ_φ ≈ 5–10° на отсчёт. Измерено на этом стенде: 5.00°
         // валидность 60/60 чанков — тракт под шумом не срывается
@@ -541,63 +561,195 @@ mod full_pipeline {
             "фазовый шум σ_φ = {sigma_deg:.2}° превышает допуск 10° (ТЗ: 5–10°)");
     }
 
-    /// ## Тест 5: Абсолютная фаза вала совпадает с фазой генератора.
+    /// ## Тест 5: Абсолютная точность фазы вала против эталона генератора (диагностический прогон).
     ///
-    /// Проверяет главный выход цепочки. Ожидание: `shaft_phase_unwrapped[k]` растёт
-    /// линейно со скоростью `2π·f_true/fs` (МНК-наклон), σ остатков < 10°.
-    /// Смещение по оси времени — групповая задержка ФНЧ
-    /// `InstantShaftPhaseCtx::group_delay_samples(f_cutoff, f_sample_dec)`.
-    #[test]
-    fn test_full_chain_absolute_shaft_phase() {
-        // TODO: 60 чанков сильного сигнала; собрать Valid-отсчёты; МНК;
-        //       проверить наклон, σ остатков и монотонность `turns`.
-        todo!()
-    }
-
-    /// ## Тест 6: Непрерывность развёрнутой фазы через стыки чанков и провал.
-    #[test]
-    fn test_full_chain_unwrapped_phase_continuity() {
-        // TODO: для всех соседних Valid-отсчётов |Δunwrapped| < π;
-        //       после провала 45 чанков — непрерывность восстанавливается
-        //       (сейчас в коде TODO(P0): turns сбрасывается в 0).
-        todo!()
-    }
-
-    /// ## Тест 7: Численная устойчивость на боевой сетке 320 кГц / 16 кГц.
+    /// Фаза проверяется против АНАЛИТИЧЕСКОГО эталона
+    /// (генератор стартует с нулевой фазы, 1X на истинной частоте):
+    /// истинная фаза в децимированном отсчёте g (1000 Гц) = 2π·F_TRUE·g/1000.
     ///
-    /// Полюса биквадов при fc = 3.5 Гц, fs = 16 кГц: r ≈ 0.99931 (против 0.989
-    /// при fs = 1 кГц). Разница в 14 раз по расстоянию до единичной окружности.
+    /// Метрики: bias — систематический сдвиг (остатки завёрнуты в (−π, π],
+    /// целые обороты развёртки — bookkeeping), σ — фазовый шум на отсчёт.
+    /// Сдвиг привязки истины СКАНИРУЕТСЯ: выход тракта относится не к моменту g,
+    /// а к g − s; таблица bias(s) покажет фактическое s конвейера
+    // Константа привязки измерена сканированием: выход тракта ~ истина(g − 4.41);
+    // целая часть (4) — некомпенсированная задержка конвейера, дробная (0.41) —
+    // КИХ + округление
+    const PHASE_REF_SHIFT: f64 = 4.0;
     #[test]
-    fn test_full_chain_numerical_stability_at_prod_rate() {
-        // TODO: F_SAMPLE = 320_000, M = 20; 2 с прогона; amplitude конечна,
-        //       максимум за 1-ю и 2-ю секунду совпадает с точностью 1e-6.
-        todo!()
+    fn test_full_chain_absolute_phase_accuracy() {
+        DebugSession::new().filter(debugging::session::debug_session::LogLevel::Debug).init();
+        let parent_dbg = Dbg::own("phase accuracy test");
+        let node = make_node(&parent_dbg);
+        let mut ctx = make_ctx();
+        let mut udp = make_udp(A_WEAK);
+
+        // === Прогрев с глобальным счётчиком: 40 слабых (захват) + 41 сильных (слежение) ===
+        // g — абсолютный номер децимированного отсчёта (1000 Гц) с начала теста.
+        // Истину считаем только инкрементально: длины чанков 25/26 отсчётов
+        // вперемешку (остаток счётчика дециматора переносится), реконструировать
+        // индекс задним числом нельзя — ошибка накопилась бы в целые обороты.
+        let mut g: f64 = 0.0;
+        let mut r0: Vec<f64> = Vec::new(); // остатки БЕЗ сдвига: phi − 2π·F·g/1000
+        for i in 0..81 {
+            let scale = if i < 40 { 1.0 } else { 2.0 };
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, scale);
+            for ph in ctx.rpm_detection.instant_shaft_phase.shaft_phase_unwrapped.iter() {
+                if let crate::PhaseStatus::Valid(phi) = ph {
+                    r0.push(*phi - TAU * F_TRUE * (g - PHASE_REF_SHIFT) / 1000.0);
+                }
+                g += 1.0;
+            }
+            // Метрика — только по установившемуся хвосту (последние 2 чанка)
+            if i == 79 { r0.clear(); }
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid);
+        assert!(r0.len() > 20, "мало валидных отсчётов: {}", r0.len());
+
+        log::debug!("f_het {:?} | δ {:+.5} Гц | delay_samples {} | valid отсчётов {}",
+            ctx.rpm_detection.capture_mode.f_het,
+            ctx.rpm_detection.standard_clarification.delta_hz,
+            ctx.rpm_detection.instant_shaft_phase.delay_samples,
+            r0.len(),
+        );
+
+        // Заворот в (−π, π]: целые обороты развёртки — bookkeeping
+        let wrap = |r: f64| (r + PI).rem_euclid(TAU) - PI;
+        // Скан сдвига привязки: выход тракта ~ истина(g − s) =>
+        // bias(s) = mean(wrap(r0 + s·шаг_фазы_за_отсчёт))
+        let step = TAU * F_TRUE / 1000.0;
+        for s in -6..=3 {
+            let mean = r0.iter().map(|&r| wrap(r + s as f64 * step)).sum::<f64>() / r0.len() as f64;
+            log::debug!("shift {s:+}: bias {:+.2}°", mean.to_degrees());
+        }
+
+        // Метрики при сдвиге 0 (для совместимости с будущим ассертом)
+        let mean0 = r0.iter().map(|&r| wrap(r)).sum::<f64>() / r0.len() as f64;
+        let sigma0 = (r0.iter().map(|&r| wrap(r - mean0).powi(2)).sum::<f64>() / r0.len() as f64).sqrt();
+        log::debug!("(shift 0) bias {:+.2}°, σ {:.3}°", mean0.to_degrees(), sigma0.to_degrees());
+
+        assert!(mean0.to_degrees().abs() < 10.0,
+            "систематический сдвиг фазы {:+.2}° (> 10°) — регрессия привязки", mean0.to_degrees());
+        assert!(sigma0.to_degrees() < 5.0,
+            "σ_φ = {:.3}° на чистом сигнале (> 5°)", sigma0.to_degrees());
+    }
+   
+    /// ## Тест 6: Старт при отсутствии сети (raw_rpm = NaN) — честный отказ, а не отравление тракта.
+    ///
+    /// Сценарий: система включилась, а сеть (внешний источник об/мин) ещё не
+    /// отдала ни одного значения — `raw_rpm = NaN`. Первый чанк ОБЯЗАН завершиться
+    /// ошибкой тракта (`ctx.err`), а не молчаливо закэшировать NaN в `f_het`:
+    /// закэшированный NaN отравил бы фазу навсегда — дальше любые чанки бесполезны.
+    ///
+    /// Затем сеть оживает (`raw_rpm = 3000`), и система обязана выйти на слежение
+    /// с точной частотой — как в тесте 1. Это доказывает, что отказ первого чанка
+    /// не оставил после себя состояния.
+    #[test]
+    fn test_full_chain_cold_start_without_network() {
+        let parent_dbg = Dbg::own("cold start test");
+        let node = make_node(&parent_dbg);
+        let mut ctx = make_ctx();
+        let mut udp = make_udp(A_WEAK);
+
+        // Сеть молчит: NaN — реальное «нет данных», а не 0 об/мин.
+        // Ноль был бы опасен: гетеродин стартовал бы на 0 Гц вне полосы.
+        ctx.raw_rpm = f64::NAN;
+
+        // Первый чанк прогоняем вручную: run_chunk падает на любом ctx.err,
+        // а здесь ошибка — И ОЖИДАЕМОЕ ПОВЕДЕНИЕ.
+        fill_chunk(&mut ctx, &mut udp, RPM_TRUE, 1.0);
+        ctx = node.eval(ctx);
+        assert!(ctx.err.is_some(),
+            "первый чанк без сети должен завершаться ошибкой тракта");
+        // Главный инвариант: NaN не закэширован — после появления сети
+        // тракт стартует с чистого листа.
+        assert!(ctx.rpm_detection.complex_local_oscillator.f_het.is_none()
+             || ctx.rpm_detection.complex_local_oscillator.f_het.unwrap().is_finite(),
+            "NaN из raw_rpm просочился в f_het: {:?}", ctx.rpm_detection.complex_local_oscillator.f_het);
+
+        // Сеть ожила — дальше обычный сценарий захвата, как в тесте 1.
+        ctx.raw_rpm = RPM_TRUE;
+        for _ in 0..40 {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 1.0);
+        }
+        for _ in 0..10 {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid);
+        assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
+        assert!((f_prec - F_TRUE).abs() < 0.05,
+            "после холодного старта: {}, истина {}", f_prec, F_TRUE);
     }
 
-    /// ## Тест 8: Устаревание сетевого RPM (ТЗ раздел 4, п. 3).
+    /// ## Тест 7: Провал сигнала в шум — захват не подтверждает «пик» шума и не портит f_het.
     #[test]
-    fn test_full_chain_network_rpm_stale() {
-        // TODO: после выхода на слежение перестать обновлять `ctx.raw_rpm`;
-        //       ожидание: DEGRADED по истечении T_max, затем Acquisition;
-        //       гетеродин продолжает работать от f_precise, ctx.err остаётся None.
-        todo!()
-    }
+    fn test_full_chain_signal_drowned_in_noise_recovers() {
+        DebugSession::new().filter(LogLevel::Debug).init();
+        let parent_dbg = Dbg::own("drowned signal test");
+        let node = make_node(&parent_dbg);
+        let mut ctx = make_ctx();
+        let mut udp = make_udp(A_WEAK);
+        let mut rng = XorShift64(0x9E3779B97F4A7C15); // фикс. зерно — детерминированность
 
-    /// ## Тест 9: Захват не должен срабатывать на чистом шуме.
-    #[test]
-    fn test_full_chain_capture_rejects_pure_noise() {
-        // TODO: scale = 0 + шум σ = 79.5 (как в тесте 4);
-        //       ожидание: `is_updated == false` на всём прогоне,
-        //       `f_precise` не меняется.
-        todo!()
-    }
+        // === Выход на слежение на чистом сигнале (сильном, чтобы детектор был уверен) ===
+        for _ in 0..40 {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 1.0);
+        }
+        for _ in 0..10 {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid);
+        let f_before = ctx.rpm_detection.capture_mode.f_het.unwrap();
 
-    /// ## Тест 10: Короткий провал не портит настройку гетеродина.
-    #[test]
-    fn test_full_chain_short_dropout_keeps_het() {
-        // TODO: провал 3 чанка (< окна уточнения 80 сэмплов), затем сигнал;
-        //       ожидание: |f_het_after − f_het_before| < 0.02 Гц.
-        //       Ловит отсутствие `StandardClarificationCtx::reset()` (п. 1.5).
-        todo!()
+        // === Провал: сигнал обнулён (scale = 0), поверх — шум −15 дБ ===
+        // Фаза генератора копится непрерывно — восстановление будет фазонепрерывным.
+        // Гоняем 45 чанков > окна истории (1000 отсчётов ≈ 40 чанков): буфер
+        // вымывается чистым шумом, «хвост» старого сигнала исчезает.
+        //
+        // Пока шум идёт меньше ~40 чанков, буфер истории ещё 
+        // содержит хвост НАСТОЯЩЕГО сигнала —
+        // пик там честный и SNR-гейт законно проходит (это не ложное
+        // срабатывание, а доработка по реальному остатку). «Чистый шум» —
+        // только после полного вымывания буфера (buffer_len ≈ 40 чанков).
+        // Главный анти-блуждание инвариант — |f_het − f_before| < 0.1 ниже.
+        let mut confirmed_late = 0usize; // подтверждения на полностью вымытом буфере
+        let mut confirmed_early = 0usize; // диагностика: легитимные ранние подтверждения
+        for i in 0..45 {
+            fill_chunk_noisy(&mut ctx, &mut udp, RPM_TRUE, 0.0, &mut rng, NOISE_STD_15DB);
+            ctx = node.eval(ctx);
+            assert!(ctx.err.is_none(), "ошибка тракта на провале: {:?}", ctx.err);
+            if ctx.rpm_detection.capture_mode.is_updated {
+                if i >= 40 { confirmed_late += 1; } else { confirmed_early += 1; }
+                log::debug!("подтверждение на шуме, чанк {i}: f_het {:?}",
+                    ctx.rpm_detection.capture_mode.f_het);
+            }
+        }
+        // После вымывания буфера — ни одного подтверждения: там уже только шум,
+        // и пик, не выделяющийся из фона, публиковать нельзя.
+        assert_eq!(confirmed_late, 0,
+            "захват подтвердил «пик» на чистом шуме (вымытый буфер) {confirmed_late} раз");
+        // Ранние подтверждения — только пока в буфере честный сигнал; заодно
+        // фиксируем их число, чтобы регрессия гейта не прошла незаметно.
+        assert!(confirmed_early <= 2, "слишком много ранних подтверждений: {confirmed_early}");
+        assert!(!ctx.rpm_detection.validity_detector.valid);
+        // Гетеродин физически у истины, не утащен шумом
+        let f_after = ctx.rpm_detection.capture_mode.f_het.unwrap();
+        assert!((f_after - f_before).abs() < 0.1,
+            "f_het испорчен шумом: {f_after}, был {f_before}");
+        assert!(!ctx.rpm_detection.validity_detector.valid);
+        // Гетеродин физически у истины, не утащен шумом
+        let f_after = ctx.rpm_detection.capture_mode.f_het.unwrap();
+        assert!((f_after - f_before).abs() < 0.1,
+            "f_het испорчен шумом: {f_after}, был {f_before}");
+
+        // === Сигнал вернулся (без шума) — тракт восстанавливается сам ===
+        for _ in 0..40 {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid);
+        assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
+        assert!((f_prec - F_TRUE).abs() < 0.05,
+            "после восстановления из шума: {}, истина {}", f_prec, F_TRUE);
     }
 }

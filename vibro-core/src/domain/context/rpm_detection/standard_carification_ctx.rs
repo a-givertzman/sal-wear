@@ -25,7 +25,12 @@ pub struct StandardClarificationCtx {
     /// Текущая оценка отклонения частоты δ, Гц (обновляется раз в окно)
     pub delta_hz: f64,
     /// Уточненная частота вращения f_het + δ, Гц (None до первого завершенного окна)
-    pub f_precise_hz: Option<f64>,
+    pub f_het_hz: Option<f64>,
+    // Флаг валидности прошлого чанка (для обнаружения фронта true->false)
+    pub prev_track_valid: bool,
+    /// δ достигла полосы слежения (|δ| >= f_cutoff) — оценка обрезана,
+    /// потребитель обязан трактовать результат как DEGRADED
+    pub delta_saturated: bool,
 }
 //
 impl StandardClarificationCtx {
@@ -67,8 +72,9 @@ impl StandardClarificationCtx {
             self.window_start_arg = self.arg_unwrapped;
             self.window_samples = 0;
             // За пределами полосы слежения оценке доверять нельзя — ограничиваем
+            self.delta_saturated = delta.abs() >= self.f_cutoff;
             self.delta_hz = delta.clamp(-self.f_cutoff, self.f_cutoff);
-            self.f_precise_hz = Some(f_het + self.delta_hz);
+            self.f_het_hz = Some(f_het + self.delta_hz);
             Some(self.delta_hz)
         } else {
             None
@@ -80,6 +86,8 @@ impl StandardClarificationCtx {
     /// ### Инициализация контекста из конфигурации
     /// - `conf` - Параметры определения RPM и фазы вала (`AnalysisConf.rpm_detection`)
     pub fn new(revs_per_window: f64, correction_gain: f64, min_window_samples: usize, f_cutoff: f64) -> Self {
+        assert!(revs_per_window > 0.0, "revs_per_window {} должно быть > 0.0", revs_per_window);
+        assert!((0.0..=1.0).contains(&correction_gain), "correction_gain {} должно быть в интервале [0,1]", correction_gain);
         Self {
             revs_per_window,
             min_window_samples,
@@ -91,7 +99,9 @@ impl StandardClarificationCtx {
             window_start_arg: 0.0,
             window_samples: 0,
             delta_hz: 0.0,
-            f_precise_hz: None,
+            f_het_hz: None,
+            prev_track_valid: false,
+            delta_saturated: false
         }
     }
     /// Сброс рабочего состояния при входе в режим захвата.
@@ -103,7 +113,8 @@ impl StandardClarificationCtx {
         self.window_start_arg = 0.0;
         self.window_samples = 0;
         self.delta_hz = 0.0;
-        self.f_precise_hz = None;
+        self.f_het_hz = None;
+        self.delta_saturated = false;
     }
 }
 //
@@ -115,12 +126,14 @@ impl Default for StandardClarificationCtx {
             window_start_arg: 0.0,
             window_samples: 0,
             delta_hz: 0.0,
-            f_precise_hz: None,
+            f_het_hz: None,
             revs_per_window: 4.0,
             min_window_samples: 64,
             apply_correction: true,
             correction_gain: 0.25,
             f_cutoff: 3.5,
+            prev_track_valid: false,
+            delta_saturated: false
         }
     }
 }

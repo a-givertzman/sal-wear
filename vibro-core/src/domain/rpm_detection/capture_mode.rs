@@ -1,7 +1,7 @@
 use std::{cell::Cell, f64::consts::PI};
 use sal_core::dbg::Dbg;
 use function_name::named;
-use crate::{AngularCtx, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
+use crate::{AngularCtx, CAPTURE_CONFIRM_TOL_HZ, CAPTURE_MIN_SNR, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
 ///
 /// Узел обработки сигналов для реализации **режима захвата (Capture Mode)**.
 ///
@@ -82,7 +82,7 @@ where
     }
     ///
     /// Выполняет поиск точной частоты в окрестности `f_center` по сетке алгоритмов Герцеля.
-    /// Возвращает уточненную частоту f_precise и максимальную амплитуду max_amp.
+    /// Возвращает уточненную частоту f_het и максимальную амплитуду max_amp.
     /// * `buf` - буфер истории децимированного сигнала.
     /// * `f_center` - исследуемая частота вращения.
     /// * `f_sample_dec` - децимированная частота вращения.
@@ -106,14 +106,10 @@ where
         let total_points = steps * 2 + 1;
         let mut amplitudes = self.amplitudes.take();
         amplitudes.clear();
-        if total_points > amplitudes.capacity()  {
-            amplitudes.reserve(total_points);
-        }
+        amplitudes.resize(total_points, 0.0); // len = total_points: записи по индексу ниже
         let mut frequencies = self.frequencies.take();
         frequencies.clear();
-        if total_points > frequencies.capacity()  {
-            frequencies.reserve(total_points);
-        }
+        frequencies.resize(total_points, 0.0);
         // 1. Сканируем сетку частот вокруг f_center
         for i in 0..total_points {
             let offset_idx = (i as f64) - (steps as f64);
@@ -143,10 +139,10 @@ where
         let y3 = amplitudes[max_idx + 1];
         let d = Self::parabolic_peak(y1, y2, y3);
         // Итоговая точная частота
-        let f_precise = frequencies[max_idx] + d * df;
+        let f_het = frequencies[max_idx] + d * df;
         self.amplitudes.set(amplitudes);
         self.frequencies.set(frequencies);
-        (f_precise, max_amp)
+        (f_het, max_amp)
     }
 }
 //
@@ -178,27 +174,55 @@ where
                 ctx.rpm_detection.capture_mode.is_updated = false;
                 return ctx;
             }
+            let tail_len = 4 * ctx.rpm_detection.decimation.decimated.len();
             let cap = &mut ctx.rpm_detection.capture_mode;
             let buf = cap.signal_buffer.make_contiguous();
-            // Запуск поиска по сетке на основе децимированного буфера истории сигнала
-            let (f_precise, max_amp) = self.find_precise_frequency(
-                buf, 
-                ctx.raw_rpm / 60.0, // Базовая частота вращения (Гц) из RPM
-                ctx.rpm_detection.decimation.f_sample_dec, 
-                cap.search_half_window_hz, 
-                cap.search_steps,
-            );
-            // Обновление состояния контекста режима захвата.
-            // Пик обязан подтверждаться текущим чанком: буфер истории отстаёт
-            // до buffer_len сэмплов, и без этой проверки захват «находит»
-            // затухающий хвост уже потерянного сигнала и портит f_precise
-            let amp_now = Self::goertzel(
-                &ctx.rpm_detection.decimation.decimated,
-                f_precise,
-                ctx.rpm_detection.decimation.f_sample_dec,
-            );
-            if f_precise.is_finite() && f_precise > 0.0 && max_amp > NOIZE_THRESHOLD && amp_now > NOIZE_THRESHOLD {
-                ctx.rpm_detection.capture_mode.f_precise = Some(f_precise);
+            let start = buf.len().saturating_sub(tail_len);
+            let tail = &buf[start..];
+            let (f_het, max_amp) = {
+                // Запуск поиска по сетке на основе децимированного буфера истории сигнала
+                self.find_precise_frequency(
+                    buf,
+                    ctx.raw_rpm / 60.0, // Базовая частота вращения (Гц) из RPM
+                    ctx.rpm_detection.decimation.f_sample_dec,
+                    cap.search_half_window_hz,
+                    cap.search_steps,
+                )
+            };
+            // Подтверждение пика свежими данными: хвост буфера ≈ 4 чанка (≈100 сэмплов).
+            // Контрольная частота: −4 Гц, если позволяет нижняя граница диапазона,
+            // иначе +4 Гц (выше 1X; 2X = 2·f_het не попадает на f_het + 4 при f_het ≥ 5).
+            // Ниже ~5 Гц (300 RPM) гармоники слипаются — там гейт фона не применяем,
+            // остаётся только абсолютный порог (ограничение задокументировано).
+            let amp_now = Self::goertzel(tail, f_het, ctx.rpm_detection.decimation.f_sample_dec);
+            let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec;
+            let df = f_sample_dec.value() / tail_len as f64;
+            let mut floors: Vec<f64> = Vec::new();
+            for k in [-4.0, -3.0, -2.0, 2.0, 3.0, 4.0] {
+                let f = f_het + k * df;
+                if f <= 0.0 || (f - 2.0 * f_het).abs() < df { continue; } // 2X и ниже Найквиста
+                floors.push(Self::goertzel(tail, f, f_sample_dec));
+            }
+            floors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let floor_ok = if floors.len() >= 3 {
+                    let floor_median = floors[floors.len() / 2];
+                    amp_now > CAPTURE_MIN_SNR * floor_median
+                } else {
+                    true // фон не оценить — ограничение диапазона, задокументировано
+                };
+            let gated = f_het.is_finite() && f_het > 0.0
+                && max_amp > NOIZE_THRESHOLD && amp_now > NOIZE_THRESHOLD && floor_ok;
+            let streak = &mut ctx.rpm_detection.capture_mode.candidate_streak;
+            let stable = gated && streak.len() == 2
+                && streak.iter().all(|&c| (f_het - c).abs() < CAPTURE_CONFIRM_TOL_HZ);
+            if gated {
+                streak.push_back(f_het);
+                if streak.len() > 2 { streak.pop_front(); }
+            } else {
+                streak.clear();
+            }
+            if stable {
+                ctx.rpm_detection.capture_mode.f_het = Some(f_het);
                 ctx.rpm_detection.capture_mode.is_updated = true;
             } else {
                 ctx.rpm_detection.capture_mode.is_updated = false;

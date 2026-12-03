@@ -56,7 +56,7 @@ impl Default for ComplexLocalOscillatorCtx {
             complex_signal: Vec::new(),
             phi_het: Vec::new(),
             phi_het_last: 0.0,
-            f_het: Some(0.0),
+            f_het: None,
         }
     }
 }

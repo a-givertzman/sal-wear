@@ -30,7 +30,7 @@ mod standard_clarification {
     fn make_ctx() -> AngularCtx {
         let mut ctx = AngularCtx::default();
         ctx.raw_rpm = 3000.0;
-        ctx.rpm_detection.capture_mode.f_precise = Some(50.0); // f_het
+        ctx.rpm_detection.capture_mode.f_het = Some(50.0); // f_het
         ctx.rpm_detection.decimation.f_sample_dec = FSampleDec(FS);
         ctx.rpm_detection.validity_detector.valid = true;
         ctx
@@ -44,10 +44,10 @@ mod standard_clarification {
         let parent_dbg = Dbg::own("standard clarification test");
         let node = StandardClarification::new(&parent_dbg, MockChild);
         let res_ctx = node.eval(ctx);
-        assert!(res_ctx.rpm_detection.standard_clarification.f_precise_hz.is_none());
+        assert!(res_ctx.rpm_detection.standard_clarification.f_het_hz.is_none());
         assert_eq!(res_ctx.rpm_detection.standard_clarification.window_samples, 25); // 26 сэмплов минус базовый
     }
-    /// Тест 2: На чистой огибающей δ измеряется точно, f_precise = f_het + δ.
+    /// Тест 2: На чистой огибающей δ измеряется точно, f_het = f_het + δ.
     #[test]
     fn test_delta_measured_on_clean_signal() {
         let mut ctx = make_ctx();
@@ -58,7 +58,7 @@ mod standard_clarification {
         let res_ctx = node.eval(ctx);
         let fr = &res_ctx.rpm_detection.standard_clarification;
         assert!((fr.delta_hz - 0.5).abs() < 1e-9, "δ = {}, истина 0.5", fr.delta_hz);
-        assert!((fr.f_precise_hz.unwrap() - 50.5).abs() < 1e-9);
+        assert!((fr.f_het_hz.unwrap() - 50.5).abs() < 1e-9);
     }
     /// Тест 3: Оценка за пределами полосы слежения обрезается f_cutoff.
     #[test]
@@ -71,7 +71,7 @@ mod standard_clarification {
         let res_ctx = node.eval(ctx);
         let fr = &res_ctx.rpm_detection.standard_clarification;
         assert_eq!(fr.delta_hz, 3.5);
-        assert_eq!(fr.f_precise_hz.unwrap(), 53.5);
+        assert_eq!(fr.f_het_hz.unwrap(), 53.5);
     }
     /// Тест 4: В штатном режиме (valid == true) гетеродин корректируется на gain·δ.
     #[test]
@@ -83,7 +83,7 @@ mod standard_clarification {
         let node = StandardClarification::new(&parent_dbg, MockChild);
         let res_ctx = node.eval(ctx);
         // f_het = 50.0 + 0.25 * 0.5 = 50.125
-        let f_new = res_ctx.rpm_detection.capture_mode.f_precise.unwrap();
+        let f_new = res_ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_new - 50.125).abs() < 1e-9, "f_het после коррекции: {}", f_new);
     }
     /// Тест 5: В режиме невалидности (valid == false) коррекция НЕ выполняется, измерение идет.
@@ -97,8 +97,8 @@ mod standard_clarification {
         let node = StandardClarification::new(&parent_dbg, MockChild);
         let res_ctx = node.eval(ctx);
         // Измерение опубликовано, но гетеродин не тронут
-        assert!(res_ctx.rpm_detection.standard_clarification.f_precise_hz.is_some());
-        assert_eq!(res_ctx.rpm_detection.capture_mode.f_precise, Some(50.0));
+        assert!(res_ctx.rpm_detection.standard_clarification.f_het_hz.is_some());
+        assert_eq!(res_ctx.rpm_detection.capture_mode.f_het, Some(50.0));
     }
     /// Тест 6: Окно, растянутое на много чанков, закрывается ровно один раз с той же точностью.
     #[test]
@@ -111,7 +111,7 @@ mod standard_clarification {
         for _ in 0..50 {
             let mut chunk = AngularCtx::default();
             chunk.raw_rpm = 3000.0;
-            chunk.rpm_detection.capture_mode.f_precise = ctx.rpm_detection.capture_mode.f_precise;
+            chunk.rpm_detection.capture_mode.f_het = ctx.rpm_detection.capture_mode.f_het;
             chunk.rpm_detection.decimation.f_sample_dec = FSampleDec(FS);
             chunk.rpm_detection.validity_detector.valid = true;
             // Переносим накопленное состояние между чанками
@@ -121,7 +121,7 @@ mod standard_clarification {
         }
         let fr = &ctx.rpm_detection.standard_clarification;
         assert!((fr.delta_hz - 0.5).abs() < 1e-9, "δ через границы чанков: {}", fr.delta_hz);
-        assert!((fr.f_precise_hz.unwrap() - 50.5).abs() < 1e-9);
+        assert!((fr.f_het_hz.unwrap() - 50.5).abs() < 1e-9);
     }
     /// Тест 7: reset() очищает состояние и результат, но сохраняет настройку.
     #[test]
@@ -131,13 +131,13 @@ mod standard_clarification {
         ctx.prev_arg = Some(1.0);
         ctx.window_samples = 500;
         ctx.delta_hz = 0.7;
-        ctx.f_precise_hz = Some(50.7);
+        ctx.f_het_hz = Some(50.7);
         ctx.reset();
         assert_eq!(ctx.arg_unwrapped, 0.0);
         assert_eq!(ctx.prev_arg, None);
         assert_eq!(ctx.window_samples, 0);
         assert_eq!(ctx.delta_hz, 0.0);
-        assert_eq!(ctx.f_precise_hz, None);
+        assert_eq!(ctx.f_het_hz, None);
         // Настройка на месте — регрессия против "*self = default()"
         assert_eq!(ctx.revs_per_window, 8.0);
         assert_eq!(ctx.correction_gain, 0.3);

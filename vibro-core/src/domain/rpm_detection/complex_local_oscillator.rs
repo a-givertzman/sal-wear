@@ -80,15 +80,25 @@ where
         ctx.rpm_detection.complex_local_oscillator.complex_signal.clear();
         ctx.rpm_detection.complex_local_oscillator.phi_het.clear();
         // Переводим грубую частоту вращения из об/мин в Гц (f_het)
-
-        let f_het = *ctx.rpm_detection.capture_mode.f_precise
-            .get_or_insert_with(|| ctx.raw_rpm / 60.0);
+        let f_het = match ctx.rpm_detection.capture_mode.f_het {
+            Some(f) if f.is_finite() && f >= 0.0 => f,
+            _ => {
+                let f = ctx.raw_rpm / 60.0;
+                if !f.is_finite() || f < 0.0 {
+                    ctx.err = Some(err!(self.dbg, "f_het не определена: raw_rpm {}", ctx.raw_rpm));
+                    return  ctx;
+                }
+                ctx.rpm_detection.capture_mode.f_het = Some(f);
+                f
+            }
+        };
         let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec;
         // Валидация входных физических параметров на корректность и бесконечность
-        if !ctx.raw_rpm.is_finite() || ctx.raw_rpm < 0.0 || !f_sample_dec.value().is_finite() || f_sample_dec.value() <= 0.0{
-            ctx.err = Some(err!(self.dbg, "ctx.raw_rpm {} or f_sample_dec {} is not a valid number", ctx.raw_rpm, f_sample_dec.value()));
+        if !f_sample_dec.value().is_finite() || f_sample_dec.value() <= 0.0 {
+            ctx.err = Some(err!(self.dbg, "f_sample_dec {} is not a valid number", f_sample_dec.value()));
             return ctx;
         }
+        ctx.rpm_detection.complex_local_oscillator.f_het = Some(f_het);
         // Расчет нормированного шага частоты и соответствующего приращения фазы на один сэмпл (delta_phi)
         let f_coeff = f_het / f_sample_dec.value();
         let delta_phi = 2.0 * PI * f_coeff;
