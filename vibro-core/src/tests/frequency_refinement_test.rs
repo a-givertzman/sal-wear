@@ -82,7 +82,7 @@ mod frequency_refinement {
             "Захват: {}, истина {}", f_captured, F_TRUE);
 
         // === Фаза 2: сигнал усилился — штатное слежение, уточнение и коррекция ===
-        for _ in 0..3 {
+        for _ in 0..30 {
             push_chunk(&mut ctx, &mut k, A_STRONG);
             ctx = node.eval(ctx);
         }
@@ -97,7 +97,7 @@ mod frequency_refinement {
         let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
         assert!((f_het - F_TRUE).abs() < assert_validation,
             "гетеродин после коррекции: {}, истина {}", f_het, F_TRUE);
-        assert!(ctx.rpm_detection.standard_clarification.delta_hz.abs() < 0.1);
+        assert!(ctx.rpm_detection.standard_clarification.delta_hz.abs() < 0.05);
     }
 
     /// Тест 2: Потеря сигнала в штатном режиме -> DEGRADED/ACQUISITION -> восстановление.

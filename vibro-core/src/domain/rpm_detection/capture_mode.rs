@@ -207,9 +207,9 @@ where
             let floor_ok = if floors.len() >= 3 {
                     let floor_median = floors[floors.len() / 2];
                     amp_now > CAPTURE_MIN_SNR * floor_median
-                } else {
-                    true // фон не оценить — ограничение диапазона, задокументировано
-                };
+            } else {
+                true // фон не оценить — ограничение диапазона, задокументировано
+            };
             let gated = f_het.is_finite() && f_het > 0.0
                 && max_amp > NOIZE_THRESHOLD && amp_now > NOIZE_THRESHOLD && floor_ok;
             let streak = &mut ctx.rpm_detection.capture_mode.candidate_streak;
