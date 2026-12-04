@@ -50,8 +50,10 @@ where
         if ctx.err.is_some() {
             return ctx.pass_err(&self.dbg, "eval");
         }
-        let f_het = *ctx.rpm_detection.complex_local_oscillator.f_het
-            .get_or_insert_with(|| ctx.raw_rpm / 60.0);
+        let Some(f_het) = ctx.rpm_detection.complex_local_oscillator.f_het else {
+            ctx.err = Some(err!(self.dbg, "f_het не определена гетеродином"));
+            return ctx;
+        };
         let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec.value();
         if !f_het.is_finite() || f_het <= 0.0 || !f_sample_dec.is_finite() || f_sample_dec <= 0.0 {
             ctx.err = Some(err!(self.dbg, "f_het {} or f_sample_dec {} is not a valid number", f_het, f_sample_dec));

@@ -1,6 +1,7 @@
-use std::{cell::Cell, f64::consts::PI};
+use std::f64::consts::PI;
 use sal_core::dbg::Dbg;
 use function_name::named;
+use smallvec::{SmallVec, smallvec};
 use crate::{AngularCtx, CAPTURE_CONFIRM_TOL_HZ, CAPTURE_MIN_SNR, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
 ///
 /// Узел обработки сигналов для реализации **режима захвата (Capture Mode)**.
@@ -10,8 +11,6 @@ use crate::{AngularCtx, CAPTURE_CONFIRM_TOL_HZ, CAPTURE_MIN_SNR, Eval, FSampleDe
 /// сетки фильтров Герцеля и параболической интерполяции.
 pub struct CaptureMode<Child> {
     child: Child,
-    amplitudes: Cell<Vec<f64>>,
-    frequencies: Cell<Vec<f64>>,
     dbg: Dbg,
 }
 
@@ -25,8 +24,6 @@ where
         let dbg = Dbg::new(parent, crate::me::<Self>());
         Self {
             child,
-            amplitudes: Cell::new(vec![]),
-            frequencies: Cell::new(vec![]),
             dbg,
         }
     }
@@ -104,12 +101,8 @@ where
         let df = half_window / (steps as f64);
         // Аллоцируем массив под амплитуды на сетке
         let total_points = steps * 2 + 1;
-        let mut amplitudes = self.amplitudes.take();
-        amplitudes.clear();
-        amplitudes.resize(total_points, 0.0); // len = total_points: записи по индексу ниже
-        let mut frequencies = self.frequencies.take();
-        frequencies.clear();
-        frequencies.resize(total_points, 0.0);
+        let mut amplitudes: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
+        let mut frequencies: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
         // 1. Сканируем сетку частот вокруг f_center
         for i in 0..total_points {
             let offset_idx = (i as f64) - (steps as f64);
@@ -128,10 +121,7 @@ where
         }
         // Если максимум оказался на самом краю сетки, мы не можем построить параболу по 3 точкам.
         if max_idx == 0 || max_idx == total_points - 1 {
-            let result =  (frequencies[max_idx], amplitudes[max_idx]);
-            self.amplitudes.set(amplitudes);
-            self.frequencies.set(frequencies);
-            return result
+            return (frequencies[max_idx], amplitudes[max_idx]);
         }
         // 3. Параболическая интерполяция по трем точкам вокруг максимума
         let y1 = amplitudes[max_idx - 1];
@@ -140,8 +130,6 @@ where
         let d = Self::parabolic_peak(y1, y2, y3);
         // Итоговая точная частота
         let f_het = frequencies[max_idx] + d * df;
-        self.amplitudes.set(amplitudes);
-        self.frequencies.set(frequencies);
         (f_het, max_amp)
     }
 }
