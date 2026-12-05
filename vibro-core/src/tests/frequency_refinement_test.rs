@@ -67,8 +67,6 @@ mod frequency_refinement {
 
         let mut ctx = make_ctx();
         let mut k = 0;
-        let chunk_count = 2; 
-        let assert_validation = (chunk_count as f64) / 0.1;
         // === Фаза 1: старт системы, слабый сигнал — должен сработать ЗАХВАТ ===
         for _ in 0..3 {
             push_chunk(&mut ctx, &mut k, A_WEAK);
@@ -92,10 +90,10 @@ mod frequency_refinement {
         assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
         // Уточнитель измерил частоту точнее, чем дала сеть.
         let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
-        assert!((f_prec - F_TRUE).abs() < assert_validation,
+        assert!((f_prec - F_TRUE).abs() < 1e-3,
             "f_het = {}, истина {}", f_prec, F_TRUE);
         let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
-        assert!((f_het - F_TRUE).abs() < assert_validation,
+        assert!((f_het - F_TRUE).abs() < 1e-3,
             "гетеродин после коррекции: {}, истина {}", f_het, F_TRUE);
         assert!(ctx.rpm_detection.standard_clarification.delta_hz.abs() < 0.05);
     }

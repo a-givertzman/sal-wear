@@ -146,7 +146,7 @@ use sal_core::dbg::Dbg;
         let samples: Vec<f64> = buf.iter()
             .map(|&v| (v as f64 - ADC_ZERO) * scale)
             .collect();
-        let frame = Frame { ts: Utc::now(), samples: Arc::new(samples), phases: Phases::new(CHUNK_RAW) };
+        let frame = Frame { ts: Utc::now(), samples: Arc::new(samples), phases: Phases::new(0) };
         ctx.push_chunk(&frame);
     }
 
@@ -570,18 +570,20 @@ use sal_core::dbg::Dbg;
 
     /// ## Тест 5: Абсолютная точность фазы вала против эталона генератора (диагностический прогон).
     ///
-    /// Фаза проверяется против АНАЛИТИЧЕСКОГО эталона
+    /// Фаза проверяется против АНАЛИЧЕСКОГО эталона
     /// (генератор стартует с нулевой фазы, 1X на истинной частоте):
     /// истинная фаза в децимированном отсчёте g (16000 Гц) = 2π·F_TRUE·g/16000.
     ///
-    /// Метрики: bias — систематический сдвиг (остатки завёрнуты в (−π, π],
-    /// целые обороты развёртки — bookkeeping), σ — фазовый шум на отсчёт.
-    /// Сдвиг привязки истины СКАНИРУЕТСЯ: выход тракта относится не к моменту g,
-    /// а к g − s; таблица bias(s) покажет фактическое s конвейера.
-    // Константа привязки измерена сканированием на прежнем стенде 1 кГц:
-    // выход тракта ~ истина(g − 4.41); на 16 кГц это ~70.6 отсчёта.
-    // Уточняется сканом ниже при первом прогоне.
-    const PHASE_REF_SHIFT: f64 = 188.0;
+    /// g считается с НУЛЕВОГО отсчёта теста (включая прогрев) — эталон абсолютный.
+    /// Эталон с поправкой на генератор: `Udp::parse` формирует sin, а тракт
+    /// меряет фазу аналитического сигнала (cos-основа), поэтому истинная фаза
+    /// в отсчёте g = 2π·F·g/FSD − π/2. Без этой поправки bias был бы ровно −90°.
+    /// Привязка выхода тракта — физическая: фаза отсчёта n относится к моменту
+    /// n − delay_samples (групповая задержка тракта, публикуемая узлом фазы).
+    /// После компенсации D остаётся систематический остаток — ошибка ФЧХ ФНЧ
+    /// на частоте δ: arg H(δ) + 2π·δ·D. При δ = 0.3 Гц, fc = 3.5 Гц теория
+    /// даёт ≈ −6.8°. Ассерт сверяет измеренный bias с этой физикой, допуск ±10°
+    /// покрывает и остаточный шум измерения.
     #[test]
     fn test_full_chain_absolute_phase_accuracy() {
         DebugSession::new().filter(debugging::session::debug_session::LogLevel::Debug).init();
@@ -591,15 +593,19 @@ use sal_core::dbg::Dbg;
         let mut udp = make_udp(A_WEAK);
 
         // === Прогрев: слабый сигнал (захват) + сильный (слежение) ===
-        // g — абсолютный номер децимированного отсчёта (16000 Гц) с начала теста.
+        // g — абсолютный номер децимированного отсчёта (16000 Гц) с НУЛЯ теста.
         // Истину считаем только инкрементально: длины чанков 25/26 отсчётов
         // вперемешку (остаток счётчика дециматора переносится), реконструировать
         // индекс задним числом нельзя — ошибка накопилась бы в целые обороты.
         let mut g: f64 = 0.0;
-        let mut r0: Vec<f64> = Vec::new(); // остатки: phi − 2π·F·(g − SHIFT)/F_SAMPLE_DEC
+        let mut r0: Vec<f64> = Vec::new(); // остатки: phi − (2π·F·(g − D)/FSD − π/2)
         for _ in 0..chunks(0.25) {
             ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 1.0);
+            g += ctx.rpm_detection.instant_shaft_phase.shaft_phase_unwrapped.len() as f64;
         }
+        // Физическая привязка: фаза отсчёта n относится к моменту n − D.
+        // D берём из тракта (group delay), а не из подогнанной константы.
+        let shift = ctx.rpm_detection.instant_shaft_phase.delay_samples as f64;
         // Сильная фаза: метрика собирается после пропуска заполнения линии
         // задержки (групповая задержка ФНЧ ~1901 отсчёт ≈ 120 мс)
         for i in 0..chunks(0.35) {
@@ -607,7 +613,7 @@ use sal_core::dbg::Dbg;
             if i >= chunks(0.15) { // линия задержки заполнена — отсчёты достоверны
                 for ph in ctx.rpm_detection.instant_shaft_phase.shaft_phase_unwrapped.iter() {
                     if let crate::PhaseStatus::Valid(phi) = ph {
-                        r0.push(*phi - TAU * F_TRUE * (g - PHASE_REF_SHIFT) / F_SAMPLE_DEC);
+                    r0.push(*phi - (TAU * F_TRUE * (g - shift) / F_SAMPLE_DEC - PI / 2.0));
                     }
                     g += 1.0;
                 }
@@ -627,21 +633,25 @@ use sal_core::dbg::Dbg;
 
         // Заворот в (−π, π]: целые обороты развёртки — bookkeeping
         let wrap = |r: f64| (r + PI).rem_euclid(TAU) - PI;
-        // Скан сдвига привязки: выход тракта ~ истина(g − s) =>
-        // bias(s) = mean(wrap(r0 + s·шаг_фазы_за_отсчёт))
+        // Скан сдвига привязки (диагностика): bias(s) показывает, где
+        // реальный «центр тяжести» тракта относительно delay_samples.
         let step = TAU * F_TRUE / F_SAMPLE_DEC;
         for s in -6..=3 {
             let mean = r0.iter().map(|&r| wrap(r + s as f64 * step)).sum::<f64>() / r0.len() as f64;
             log::debug!("shift {s:+}: bias {:+.2}°", mean.to_degrees());
         }
 
-        // Метрики при сдвиге 0 (PHASE_REF_SHIFT учтён в остатках)
+        // Метрика при физической привязке (shift = delay_samples):
+        // остаток — ошибка ФЧХ ФНЧ на δ (~−7° по теории).
         let mean0 = r0.iter().map(|&r| wrap(r)).sum::<f64>() / r0.len() as f64;
         let sigma0 = (r0.iter().map(|&r| wrap(r - mean0).powi(2)).sum::<f64>() / r0.len() as f64).sqrt();
-        log::debug!("(shift 0) bias {:+.2}°, σ {:.3}°", mean0.to_degrees(), sigma0.to_degrees());
+        log::debug!("(delay_samples) bias {:+.2}°, σ {:.3}°", mean0.to_degrees(), sigma0.to_degrees());
 
+        // Физический допуск: теория даёт arg H(δ) + 2π·δ·D ≈ −6.8° при δ = 0.3 Гц;
+        // ±10° покрывает теорию и остаточный шум измерения остатка.
         assert!(mean0.to_degrees().abs() < 10.0,
-            "систематический сдвиг фазы {:+.2}° (> 10°) — регрессия привязки", mean0.to_degrees());
+            "систематический сдвиг фазы {:+.2}° (> 10°) — регрессия привязки; теория ≈ −6.8°",
+            mean0.to_degrees());
         assert!(sigma0.to_degrees() < 5.0,
             "σ_φ = {:.3}° на чистом сигнале (> 5°)", sigma0.to_degrees());
     }

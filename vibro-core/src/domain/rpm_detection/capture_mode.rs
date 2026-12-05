@@ -178,25 +178,35 @@ where
                 )
             };
             // Подтверждение пика свежими данными: хвост буфера ≈ 4 чанка (≈100 сэмплов).
-            // Контрольная частота: −4 Гц, если позволяет нижняя граница диапазона,
-            // иначе +4 Гц (выше 1X; 2X = 2·f_het не попадает на f_het + 4 при f_het ≥ 5).
-            // Ниже ~5 Гц (300 RPM) гармоники слипаются — там гейт фона не применяем,
-            // остаётся только абсолютный порог (ограничение задокументировано).
+            // Гейт фона: пик должен превосходить медиану шумового фона.
+            // Отстройки заданы в БИНАХ разрешения окна tail (df = fs/N), а не
+            // в герцах: на 16 кГц с tail ~100 отсчётов бин = 160 Гц, фактические
+            // отстройки — сотни герц от 1X. Это фон общего спектра («далеко от
+            // 1X»), а не окрестность пика: окно ~6 мс физически не разрешает
+            // ближние отстройки порядка герц. Контрольная частота −4 бина, если
+            // позволяет нижняя граница диапазона, иначе +4 (2X = 2·f_het на
+            // f_het + 4·df не попадает при f_het ≥ 4·df). Ниже ~4·df (300 RPM
+            // на 16 кГц) гармоники сливаются — гейт фона не применяем, остаётся
+            // только абсолютный порог NOIZE_THRESHOLD (ограничение задокументировано).
             let amp_now = Self::goertzel(tail, f_het, ctx.rpm_detection.decimation.f_sample_dec);
             let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec;
-            let df = f_sample_dec.value() / tail_len as f64;
+            // max(1): защита от вырожденного чанка (пустой tail) — иначе df = inf,
+            // все floors отбрасывались бы и гейт молча отключался.
+            let df = f_sample_dec.value() / tail_len.max(1) as f64;
             let mut floors: Vec<f64> = Vec::new();
             for k in [-4.0, -3.0, -2.0, 2.0, 3.0, 4.0] {
                 let f = f_het + k * df;
-                if f <= 0.0 || (f - 2.0 * f_het).abs() < df { continue; } // 2X и ниже Найквиста
-                floors.push(Self::goertzel(tail, f, f_sample_dec));
+                if !f.is_finite() || f <= 0.0 || (f - 2.0 * f_het).abs() < df { continue; } // 2X и ниже Найквиста
+                let fl = Self::goertzel(tail, f, f_sample_dec);
+                if fl.is_finite() { floors.push(fl); }
             }
             floors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let floor_ok = if floors.len() >= 3 {
-                    let floor_median = floors[floors.len() / 2];
-                    amp_now > CAPTURE_MIN_SNR * floor_median
+                let floor_median = floors[floors.len() / 2];
+                amp_now > CAPTURE_MIN_SNR * floor_median
             } else {
-                true // фон не оценить — ограничение диапазона, задокументировано
+                true // фон не оценить (короткая история/вырожденный чанк) —
+                        // гейт не применяем; абсолютный порог amp_now всё равно на месте
             };
             let gated = f_het.is_finite() && f_het > 0.0
                 && max_amp > NOIZE_THRESHOLD && amp_now > NOIZE_THRESHOLD && floor_ok;

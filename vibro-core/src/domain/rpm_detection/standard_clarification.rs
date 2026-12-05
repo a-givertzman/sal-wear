@@ -55,7 +55,7 @@ where
             return ctx;
         };
         let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec.value();
-        if !f_het.is_finite() || f_het <= 0.0 || !f_sample_dec.is_finite() || f_sample_dec <= 0.0 {
+        if !f_het.is_finite() || f_het < 0.0 || !f_sample_dec.is_finite() || f_sample_dec <= 0.0 {
             ctx.err = Some(err!(self.dbg, "f_het {} or f_sample_dec {} is not a valid number", f_het, f_sample_dec));
             return ctx;
         }
@@ -65,6 +65,10 @@ where
             fr.reset();
         }
         fr.prev_track_valid = track_valid;
+        if f_het == 0.0 {
+            fr.reset();
+            return ctx;
+        }
         // Длина окна усреднения — целое число периодов оборота вала
         let window_len = fr.window_len_samples(f_sample_dec, f_het);
         for y in ctx.rpm_detection.lpf_tracking_band.filtered_signal.iter() {

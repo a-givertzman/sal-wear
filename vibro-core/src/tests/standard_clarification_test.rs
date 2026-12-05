@@ -30,7 +30,8 @@ mod standard_clarification {
     fn make_ctx() -> AngularCtx {
         let mut ctx = AngularCtx::default();
         ctx.raw_rpm = 3000.0;
-        ctx.rpm_detection.capture_mode.f_het = Some(50.0); // f_het
+        ctx.rpm_detection.complex_local_oscillator.f_het = Some(50.0); // f_het
+        ctx.rpm_detection.capture_mode.f_het = Some(50.0);
         ctx.rpm_detection.decimation.f_sample_dec = FSampleDec(FS);
         ctx.rpm_detection.validity_detector.valid = true;
         ctx
@@ -116,6 +117,7 @@ mod standard_clarification {
             chunk.rpm_detection.validity_detector.valid = true;
             // Переносим накопленное состояние между чанками
             chunk.rpm_detection.standard_clarification = ctx.rpm_detection.standard_clarification.clone();
+            chunk.rpm_detection.complex_local_oscillator = ctx.rpm_detection.complex_local_oscillator.clone();
             push_samples(&mut chunk, &mut k, 26, 0.5);
             ctx = node.eval(chunk);
         }
