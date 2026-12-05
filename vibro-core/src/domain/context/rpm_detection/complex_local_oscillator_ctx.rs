@@ -4,6 +4,7 @@ use rustfft::num_complex::Complex;
 ///
 /// Контекст хранит состояние фазы гетеродина для обеспечения непрерывности интегрирования 
 /// между обрабатываемыми чанками данных, а также буферы выходного комплексного сигнала.
+#[derive(Debug, Clone)]
 pub struct ComplexLocalOscillatorCtx {
     /// Комплексный аналитический сигнал `y[n] = I[n] + j*Q[n]`.
     /// 
@@ -56,7 +57,7 @@ impl Default for ComplexLocalOscillatorCtx {
             complex_signal: Vec::new(),
             phi_het: Vec::new(),
             phi_het_last: 0.0,
-            f_het: Some(0.0),
+            f_het: None,
         }
     }
 }

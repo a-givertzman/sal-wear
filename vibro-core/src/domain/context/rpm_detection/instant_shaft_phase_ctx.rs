@@ -129,6 +129,8 @@ impl InstantShaftPhaseCtx {
     /// Групповая задержка каскада на нулевой частоте, в отсчётах после децимации.
     /// D = (1/Q1 + 1/Q2) / (2π·fc) · f_sample_dec  (производная ФЧХ по ω при ω → 0).
     pub fn group_delay_samples(f_cutoff: f64, f_sample_dec: FSampleDec<f64>) -> usize {
+        assert!(f_cutoff.is_finite() && f_cutoff > 0.0, "f_cutoff {} должна быть > 0", f_cutoff);
+        assert!(f_sample_dec.value().is_finite() && f_sample_dec.value() > 0.0, "f_sample_dec {} должна быть > 0", f_sample_dec.value());
         let tau = (1.0 / Q_FACTOR_1 + 1.0 / Q_FACTOR_2) / (2.0 * std::f64::consts::PI * f_cutoff);
         (tau * f_sample_dec.value()).round() as usize
     }
@@ -146,5 +148,15 @@ impl Default for InstantShaftPhaseCtx {
     /// Выходной вектор инициализируется с нулевой емкостью без выделения памяти на куче. 
     /// Для промышленной потоковой обработки рекомендуется использовать метод `new` во избежание 
     /// динамических реаллокаций памяти в "горячем" цикле расчетов.
-    fn default() -> Self { Self::new(0, 0.0, FSampleDec(0.0)) }
+    fn default() -> Self {
+        Self {
+            shaft_phase: Vec::new(),
+            shaft_phase_unwrapped: Vec::new(),
+            ready: Vec::new(),
+            phi_delay: VecDeque::new(),
+            delay_samples: 0,
+            prev_phase: f64::NAN,
+            turns: 0,
+        }
+    }
 }

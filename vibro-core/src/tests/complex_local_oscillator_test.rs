@@ -154,6 +154,11 @@ mod tests {
         let mut ctx = ctx;
         ctx.raw_rpm = 60.0 * 60.0; // Симулируем мгновенное ускорение генератора/двигателя
         ctx.rpm_detection.decimation.decimated = vec![1.0; n_samples];
+        // Гетеродин читает f_het из capture_mode.f_het (контракт п. 1–3: источник
+        // истины — захват/уточнение, а не прямой raw_rpm). В реальном конвейере
+        // при скачке частоты захват инвалидирует f_het (переход в Acquisition) —
+        // эмулируем то же самое, иначе узел законно продолжит старую частоту:
+        ctx.rpm_detection.capture_mode.f_het = None;
         // Прогоняем второй пакет через гетеродин
         let ctx = n.eval(ctx);
         let phi = &ctx.rpm_detection.complex_local_oscillator.phi_het;

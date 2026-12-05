@@ -1,7 +1,8 @@
 use std::f64::consts::PI;
 use sal_core::dbg::Dbg;
 use function_name::named;
-use crate::{AngularCtx, Eval, FSampleDec, NOIZE_THRESHOLD};
+use smallvec::{SmallVec, smallvec};
+use crate::{AngularCtx, CAPTURE_CONFIRM_TOL_HZ, CAPTURE_MIN_SNR, Eval, FSampleDec, NOIZE_THRESHOLD, TrackState};
 ///
 /// Узел обработки сигналов для реализации **режима захвата (Capture Mode)**.
 ///
@@ -31,6 +32,7 @@ where
     /// * `buf` - буфер истории децимированного сигнала.
     /// * `f` - исследуемая частота вращения.
     /// * `f_sample_dec` - децимированная частота вращения.
+    #[inline]
     pub fn goertzel(buf: &[f64], f: f64, f_sample_dec: FSampleDec<f64>) -> f64 {
         let f_sample = f_sample_dec.value();
         if buf.is_empty() || !f.is_finite() || !(f > 0.0 && f < f_sample / 2.0) || !(f_sample > 0.0) {
@@ -58,6 +60,7 @@ where
     ///
     /// Вычисляет суббинное смещение вершины параболы по трем точкам.
     /// Возвращает смещение относительно центральной точки (y2) в диапазоне [-0.5, 0.5].
+    #[inline]
     pub fn parabolic_peak(y1: f64, y2: f64, y3: f64) -> f64 {
         // Знаменатель формулы: y1 - 2*y2 + y3
         let denominator = y1 - 2.0 * y2 + y3;
@@ -76,13 +79,15 @@ where
     }
     ///
     /// Выполняет поиск точной частоты в окрестности `f_center` по сетке алгоритмов Герцеля.
-    /// Возвращает уточненную частоту f_precise и максимальную амплитуду max_amp.
+    /// Возвращает уточненную частоту f_het и максимальную амплитуду max_amp.
     /// * `buf` - буфер истории децимированного сигнала.
     /// * `f_center` - исследуемая частота вращения.
     /// * `f_sample_dec` - децимированная частота вращения.
     /// * `half_window` - полуширина окна поиска вокруг f_center.
     /// * `step` - количество шагов в ОДНУ сторону от центра окрестности `f_center` (всего точек на сетке будет: steps * 2 + 1).
+    #[inline]
     pub fn find_precise_frequency(
+        &self,
         buf: &[f64],
         f_center: f64,
         f_sample_dec: FSampleDec<f64>,
@@ -96,8 +101,8 @@ where
         let df = half_window / (steps as f64);
         // Аллоцируем массив под амплитуды на сетке
         let total_points = steps * 2 + 1;
-        let mut amplitudes = vec![0.0f64; total_points];
-        let mut frequencies = vec![0.0f64; total_points];
+        let mut amplitudes: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
+        let mut frequencies: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
         // 1. Сканируем сетку частот вокруг f_center
         for i in 0..total_points {
             let offset_idx = (i as f64) - (steps as f64);
@@ -124,8 +129,8 @@ where
         let y3 = amplitudes[max_idx + 1];
         let d = Self::parabolic_peak(y1, y2, y3);
         // Итоговая точная частота
-        let f_precise = frequencies[max_idx] + d * df;
-        (f_precise, max_amp)
+        let f_het = frequencies[max_idx] + d * df;
+        (f_het, max_amp)
     }
 }
 //
@@ -150,26 +155,72 @@ where
                 d.capture_mode.signal_buffer.push_back(x);
             }
         }
-        if !ctx.rpm_detection.validity_detector.valid {
+        if ctx.rpm_detection.validity_detector.state == TrackState::Acquisition {
             // Поиск только при достаточной истории: короткий буфер даёт
             // разрешение ~1/T и бессмысленную оценку (на старте системы)
             if ctx.rpm_detection.capture_mode.signal_buffer.len() < ctx.rpm_detection.capture_mode.buffer_len / 2 {
                 ctx.rpm_detection.capture_mode.is_updated = false;
                 return ctx;
             }
+            let tail_len = 4 * ctx.rpm_detection.decimation.decimated.len();
             let cap = &mut ctx.rpm_detection.capture_mode;
             let buf = cap.signal_buffer.make_contiguous();
-            // Запуск поиска по сетке на основе децимированного буфера истории сигнала
-            let (f_precise, max_amp) = Self::find_precise_frequency(
-                buf, 
-                ctx.raw_rpm / 60.0, // Базовая частота вращения (Гц) из RPM
-                ctx.rpm_detection.decimation.f_sample_dec, 
-                cap.search_half_window_hz, 
-                cap.search_steps,
-            );
-            // Обновление состояния контекста режима захвата
-            if f_precise.is_finite() && f_precise > 0.0 && max_amp > NOIZE_THRESHOLD {
-                ctx.rpm_detection.capture_mode.f_precise = Some(f_precise);
+            let start = buf.len().saturating_sub(tail_len);
+            let tail = &buf[start..];
+            let (f_het, max_amp) = {
+                // Запуск поиска по сетке на основе децимированного буфера истории сигнала
+                self.find_precise_frequency(
+                    buf,
+                    ctx.raw_rpm / 60.0, // Базовая частота вращения (Гц) из RPM
+                    ctx.rpm_detection.decimation.f_sample_dec,
+                    cap.search_half_window_hz,
+                    cap.search_steps,
+                )
+            };
+            // Подтверждение пика свежими данными: хвост буфера ≈ 4 чанка (≈100 сэмплов).
+            // Гейт фона: пик должен превосходить медиану шумового фона.
+            // Отстройки заданы в БИНАХ разрешения окна tail (df = fs/N), а не
+            // в герцах: на 16 кГц с tail ~100 отсчётов бин = 160 Гц, фактические
+            // отстройки — сотни герц от 1X. Это фон общего спектра («далеко от
+            // 1X»), а не окрестность пика: окно ~6 мс физически не разрешает
+            // ближние отстройки порядка герц. Контрольная частота −4 бина, если
+            // позволяет нижняя граница диапазона, иначе +4 (2X = 2·f_het на
+            // f_het + 4·df не попадает при f_het ≥ 4·df). Ниже ~4·df (300 RPM
+            // на 16 кГц) гармоники сливаются — гейт фона не применяем, остаётся
+            // только абсолютный порог NOIZE_THRESHOLD (ограничение задокументировано).
+            let amp_now = Self::goertzel(tail, f_het, ctx.rpm_detection.decimation.f_sample_dec);
+            let f_sample_dec = ctx.rpm_detection.decimation.f_sample_dec;
+            // max(1): защита от вырожденного чанка (пустой tail) — иначе df = inf,
+            // все floors отбрасывались бы и гейт молча отключался.
+            let df = f_sample_dec.value() / tail_len.max(1) as f64;
+            let mut floors: Vec<f64> = Vec::new();
+            for k in [-4.0, -3.0, -2.0, 2.0, 3.0, 4.0] {
+                let f = f_het + k * df;
+                if !f.is_finite() || f <= 0.0 || (f - 2.0 * f_het).abs() < df { continue; } // 2X и ниже Найквиста
+                let fl = Self::goertzel(tail, f, f_sample_dec);
+                if fl.is_finite() { floors.push(fl); }
+            }
+            floors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let floor_ok = if floors.len() >= 3 {
+                let floor_median = floors[floors.len() / 2];
+                amp_now > CAPTURE_MIN_SNR * floor_median
+            } else {
+                true // фон не оценить (короткая история/вырожденный чанк) —
+                        // гейт не применяем; абсолютный порог amp_now всё равно на месте
+            };
+            let gated = f_het.is_finite() && f_het > 0.0
+                && max_amp > NOIZE_THRESHOLD && amp_now > NOIZE_THRESHOLD && floor_ok;
+            let streak = &mut ctx.rpm_detection.capture_mode.candidate_streak;
+            let stable = gated && streak.len() == 2
+                && streak.iter().all(|&c| (f_het - c).abs() < CAPTURE_CONFIRM_TOL_HZ);
+            if gated {
+                streak.push_back(f_het);
+                if streak.len() > 2 { streak.pop_front(); }
+            } else {
+                streak.clear();
+            }
+            if stable {
+                ctx.rpm_detection.capture_mode.f_het = Some(f_het);
                 ctx.rpm_detection.capture_mode.is_updated = true;
             } else {
                 ctx.rpm_detection.capture_mode.is_updated = false;

@@ -49,6 +49,11 @@ fn prod_ctx() -> AngularCtx {
                     t-update-s: 0.5
                     delta-f-net-hz: 3.0
                     band-margin-hz: 2.0
+                    refinement-revs-per-window: 4.0
+                    refinement-correction-gain: 0.25
+                    refinement-min-window-samples: 64
+                    capture-history-s: 1.0
+                    search-steps: 10
     "#).unwrap();
     let f_sample = FSample(conf.adc.sample_rate_hz);
     let rd = &conf.analysis.rpm_detection;

@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 /// и последующего точного восстановления фазы через параболическую интерполяцию.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureModeCtx {
-    /// Точная вычисленная частота f_precise после параболической интерполяции.
-    pub f_precise: Option<f64>,
+    /// Точная вычисленная частота f_het после параболической интерполяции.
+    pub f_het: Option<f64>,
     /// Полуширина окна поиска вокруг базовой частоты гетеродина f в Герцах.
     /// Определяет границы сканирования: f - delat_F, f + delta_F
     pub search_half_window_hz: f64,
@@ -24,6 +24,10 @@ pub struct CaptureModeCtx {
     pub buffer_len: usize,
     /// Флаг, указывающий, что в текущем цикле была успешно найдена и обновлена точная частота.
     pub is_updated: bool,
+    /// Кандидаты на подтверждение: частоты пика, прошедшие гейт, на двух
+    /// последних чанках. Устойчивость: f_het публикуется,
+    /// только если пик повторился ТРИ чанка подряд в пределах CONFIRM_TOL_HZ.
+    pub candidate_streak: VecDeque<f64>,
 }
 //
 impl CaptureModeCtx {
@@ -37,20 +41,14 @@ impl CaptureModeCtx {
     ///   суббинная оценка частоты и устойчивее к шуму (разрешение ~1/T).
     pub fn new(half_window: f64, search_steps: usize, buffer_len: usize) -> Self {
         Self {
-            f_precise: None,
+            f_het: None,
             search_half_window_hz: half_window.abs(),
             search_steps: search_steps.max(1),
             is_updated: false,
             buffer_len,
             signal_buffer: VecDeque::with_capacity(buffer_len + 1),
+            candidate_streak: VecDeque::new(),
         }
-    }
-    ///
-    /// Сбрасывает вычисленную частоту и флаги обновления в исходное состояние.
-    /// Вызывается принудительно при полной потере сигнала или переинициализации трекера.
-    pub fn reset(&mut self) {
-        self.f_precise = None;
-        self.is_updated = false;
     }
     ///
     /// Вычисляет дискретное расстояние (разрешение) между соседними узлами сетки поиска ($\Delta f$).
@@ -67,16 +65,17 @@ impl CaptureModeCtx {
 impl Default for CaptureModeCtx {
     /// Инициализирует контекст со стабильными консервативными параметрами по умолчанию.
     /// 
-    /// По умолчанию: f_precise = 0.0, окно поиска 2.0 Гц, 5 шагов в каждую сторону 
+    /// По умолчанию: f_het = 0.0, окно поиска 2.0 Гц, 5 шагов в каждую сторону 
     /// (шаг сетки delta_f = 0.4 Гц, всего 11 расчетных точек).
     fn default() -> Self {
         Self {
-            f_precise: Some(0.0),
+            f_het: None,
             search_half_window_hz: 2.0,
             search_steps: 5,
             is_updated: false,
             buffer_len: 16000,
             signal_buffer: VecDeque::with_capacity(16000 + 1),
+            candidate_streak: VecDeque::new(),
         }
     }
 }
