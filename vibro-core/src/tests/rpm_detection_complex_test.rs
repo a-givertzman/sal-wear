@@ -606,11 +606,12 @@ use sal_core::dbg::Dbg;
         // Физическая привязка: фаза отсчёта n относится к моменту n − D.
         // D берём из тракта (group delay), а не из подогнанной константы.
         let shift = ctx.rpm_detection.instant_shaft_phase.delay_samples as f64;
-        // Сильная фаза: метрика собирается после пропуска заполнения линии
-        // задержки (групповая задержка ФНЧ ~1901 отсчёт ≈ 120 мс)
+        // Сильная фаза: линия задержки уже полна (прогрев 0.25 с = 4000
+        // отсчётов > D = 1901). Пропускаем τ установления ФНЧ (~120 мс) после
+        // скачка амплитуды — до этого переходная характеристика искажает остаток.
         for i in 0..chunks(0.35) {
             ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
-            if i >= chunks(0.15) { // линия задержки заполнена — отсчёты достоверны
+            if i >= chunks(0.15) { // ФНЧ установился после смены амплитуды
                 for ph in ctx.rpm_detection.instant_shaft_phase.shaft_phase_unwrapped.iter() {
                     if let crate::PhaseStatus::Valid(phi) = ph {
                     r0.push(*phi - (TAU * F_TRUE * (g - shift) / F_SAMPLE_DEC - PI / 2.0));
@@ -647,10 +648,13 @@ use sal_core::dbg::Dbg;
         let sigma0 = (r0.iter().map(|&r| wrap(r - mean0).powi(2)).sum::<f64>() / r0.len() as f64).sqrt();
         log::debug!("(delay_samples) bias {:+.2}°, σ {:.3}°", mean0.to_degrees(), sigma0.to_degrees());
 
-        // Физический допуск: теория даёт arg H(δ) + 2π·δ·D ≈ −6.8° при δ = 0.3 Гц;
-        // ±10° покрывает теорию и остаточный шум измерения остатка.
-        assert!(mean0.to_degrees().abs() < 10.0,
-            "систематический сдвиг фазы {:+.2}° (> 10°) — регрессия привязки; теория ≈ −6.8°",
+        // Компенсация ФЧХ ФНЧ даёт остаток arg H(δ) + 2π·δ·D, δ убывает по мере
+        // сходимости коррекции (за 0.2 с сбора метрики ≈ 2.5 окна δ стянута
+        // с ~0.17 до ~0.03 Гц): ожидаемый bias в диапазоне −7°…0°.
+        // Асимметричный допуск ловит и потерю компенсации (bias → +),
+        // и её перекомпенсацию (bias < −12°).
+        assert!((-12.0..=1.0).contains(&mean0.to_degrees()),
+            "bias {:+.2}° вне физического диапазона −12°…+1° (ожидание ≈ −7°…0°)",
             mean0.to_degrees());
         assert!(sigma0.to_degrees() < 5.0,
             "σ_φ = {:.3}° на чистом сигнале (> 5°)", sigma0.to_degrees());
@@ -768,5 +772,117 @@ use sal_core::dbg::Dbg;
         let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
         assert!((f_prec - F_TRUE).abs() < 0.05,
             "после восстановления из шума: {}, истина {}", f_prec, F_TRUE);
+    }
+    
+    /// ## Тест 8: Остановка вала → пуск. Гетеродин обязан подхватить частоту из сети.
+    ///
+    /// Ловит залипание `capture_mode.f_het = Some(0.0)`: если ноль, появившийся
+    /// при остановленном вале (raw_rpm = 0), кэшируется гетеродином навсегда,
+    /// после пуска тракт либо уходит в полный перезахват, либо не восстанавливается
+    /// вовсе (истина вне окна поиска вокруг нуля).
+    ///
+    /// Контракт по ТЗ: остановленный вал — штатное состояние (флаг валидности,
+    /// не ошибка тракта). Поэтому на всём участке стопа `ctx.err` обязан быть
+    /// None — это и проверяет run_chunk (падает на любом err).
+    #[test]
+    fn test_full_chain_stop_then_restart() {
+        let parent_dbg = Dbg::own("stop-restart test");
+        let node = make_node(&parent_dbg);
+        let mut ctx = make_ctx();
+        let mut udp = make_udp(A_WEAK);
+
+        // === Выходим на слежение: слабый (захват) + сильный (Valid) ===
+        for _ in 0..chunks(2.0) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 1.0);
+        }
+        for _ in 0..chunks(0.35) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid);
+        assert_eq!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
+        let f_het_before = ctx.rpm_detection.capture_mode.f_het.unwrap();
+        assert!((f_het_before - F_TRUE).abs() < 0.05, "не вышли на истину до стопа: {f_het_before}");
+
+        // === Останов: сеть отдаёт 0 RPM, вибрации 1X нет (scale = 0) ===
+        // Генератор тот же и фазы копит дальше — пуск будет фазонепрерывным,
+        // как у реального вала. Один udp на весь тест — принцип стенда №1.
+        ctx.raw_rpm = 0.0;
+        for _ in 0..chunks(0.3) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 0.0);
+        }
+        // Останов — не ошибка тракта (иначе run_chunk уже упал бы на ctx.err).
+        // Штатная деградация: невалидность длиннее settle → Acquisition,
+        // публикации частоты нет (SC обнуляет её в ветке f_het == 0).
+        assert!(!ctx.rpm_detection.validity_detector.valid);
+        assert_ne!(ctx.rpm_detection.validity_detector.state, TrackState::Valid);
+        // Публикация на стопе: гетеродин удерживает последнюю валидную
+        // настройку (50.3, capture_mode.f_het > 0), поэтому SC по контракту
+        // «меряет всегда» и f_het_hz остаётся Some — измеренным по тишине.
+        // Недоверие к нему выражает флаг valid, а не отсутствие значения.
+        // Критично другое: публикация НЕ должна быть нулём/мусором у нуля —
+        // это и есть признак залипания Some(0.0), который ловит тест.
+        // (Ветка f_het == 0 — холодный старт на стоящем валу — покрыта
+        // юнит-тестом test_stopped_shaft_is_not_an_error.)
+        let published = ctx.rpm_detection.standard_clarification.f_het_hz;
+        assert!(published.map_or(true, |f| f > 1.0),
+            "при остановленном вале опубликована подозрительная частота {published:?} — залипание нуля?");
+
+        // === Пуск: сеть вернула обороты, сигнал 1X вернулся ===
+        ctx.raw_rpm = 3000.0; // сеть по-прежнему «врёт» на −0.3 Гц — как в других тестах
+        for _ in 0..chunks(0.5) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        // Тракт восстановился САМ, без участия оператора: гетеродин подхватил
+        // 50.0 из сети (а не залипший 0.0), огибающая нарастла за τ ФНЧ,
+        // уточнение стянуло к истине.
+        assert!(ctx.rpm_detection.validity_detector.valid,
+            "не восстановились после пуска: valid = false");
+        let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
+        assert!((f_het - F_TRUE).abs() < 0.05,
+            "f_het после пуска: {f_het}, истина {F_TRUE} — гетеродин не подхватил частоту");
+        let f_prec = ctx.rpm_detection.standard_clarification.f_het_hz.unwrap();
+        assert!((f_prec - F_TRUE).abs() < 0.05,
+            "f_het_hz после пуска: {f_prec}, истина {F_TRUE}");
+    }
+    /// ## Тест 9: Холодный старт на стоящем валу → пуск (регрессия залипания
+    /// гетеродина на 0 Гц).
+    ///
+    /// Сценарий: сеть отдаёт raw_rpm = 0.0, пока вал стоит.
+    /// Если бы CLO кэшировал Some(0.0), после пуска гетеродин залип бы
+    /// на нуле, 1X (50.3 Гц) оказался бы вне полосы ФНЧ, а захват искал бы
+    /// в окрестности 0 ± 5 Гц — истина там отсутствует, восстановление
+    /// невозможно. Правильное поведение: ноль НЕ кэшируется, после пуска
+    /// гетеродин берёт 50.0 из сети напрямую — без полного перезахвата.
+    #[test]
+    fn test_full_chain_cold_start_stopped_shaft_then_restart() {
+        let parent_dbg = Dbg::own("cold stopped-restart test");
+        let node = make_node(&parent_dbg);
+        let mut ctx = make_ctx();
+        let mut udp = make_udp(A_WEAK);
+
+        // === Вал стоит с самого включения: сеть отдаёт 0, сигнала 1X нет ===
+        ctx.raw_rpm = 0.0;
+        for _ in 0..chunks(0.5) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 0.0);
+        }
+        // Остановленный вал — штатное состояние: run_chunk падает на любом
+        // ctx.err, дошли сюда — ошибки нет.
+        assert!(!ctx.rpm_detection.validity_detector.valid);
+        // Главное: ноль частоты НЕ кэширован — после пуска гетеродин подхватит
+        // сеть напрямую, а не залипнет.
+        assert!(ctx.rpm_detection.capture_mode.f_het.is_none()
+            || ctx.rpm_detection.capture_mode.f_het.unwrap() > 1.0,
+            "залипание частоты на стопе: {:?}", ctx.rpm_detection.capture_mode.f_het);
+
+        // === Пуск: сеть 3000 RPM (истина 50.3), сигнал вернулся ===
+        ctx.raw_rpm = 3000.0;
+        for _ in 0..chunks(1.0) {
+            ctx = run_chunk(&node, ctx, &mut udp, RPM_TRUE, 2.0);
+        }
+        assert!(ctx.rpm_detection.validity_detector.valid,
+            "не восстановились после пуска со стопа: valid = false");
+        let f_het = ctx.rpm_detection.capture_mode.f_het.unwrap();
+        assert!((f_het - F_TRUE).abs() < 0.2,
+            "f_het после пуска: {f_het}, истина {F_TRUE}");
     }
 }
