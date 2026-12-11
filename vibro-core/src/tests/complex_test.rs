@@ -31,7 +31,17 @@ fn complex_test () {
     "#).unwrap();
     let inputs = Arc::new(MockEventValues::new());
     let mut samples = vec![0u16; conf.adc.chunk_size];
-    let mut ctx = AngularCtx::new(conf.adc.sample_rate_hz, conf.adc.chunk_size);
+    let mut ctx = AngularCtx::new(
+        crate::FSample(conf.adc.sample_rate_hz), 
+        conf.adc.chunk_size,
+        conf.analysis.rpm_detection.decimation_factor(crate::FSample(conf.adc.sample_rate_hz as f64)), 
+        conf.analysis.rpm_detection.tracking_band_hz(),
+        conf.analysis.rpm_detection.capture_history_s,
+        conf.analysis.rpm_detection.search_steps,
+        conf.analysis.rpm_detection.refinement_revs_per_window,
+        conf.analysis.rpm_detection.refinement_correction_gain,
+        conf.analysis.rpm_detection.refinement_min_window_samples,
+    ); // VORZHEV Z.A. 13.10.2026
     let angular_grid = AngularGrid::new(&dbg,
         conf.adc.chunk_size,
         Autocorrelation::new(&dbg,
@@ -163,10 +173,11 @@ fn complex_test () {
         // для тестирования вручную обновляем rpm на входе, в работе он будет приходить извне
         inputs.set_rpm(rpm);
         
-        // ctx.push_chunk(&samples);
+        let frame = Frame::raw(ts, conf.adc.dc_offset, &samples);
+        ctx.push_chunk(&frame);
         let phases;
         (ctx, phases) = angular_grid.eval(ctx);
-        let frame = Frame::new(ts, conf.adc.dc_offset, &samples, phases);
+        let frame = Arc::new(frame.with_phases(phases));
 
         match &ctx.err {
             Some(err) => log::warn!("{}", err),
