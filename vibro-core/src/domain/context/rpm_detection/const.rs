@@ -42,3 +42,15 @@ pub const CAPTURE_MIN_SNR: f64 = 2.5;
 /// Пороги амплитуд (`NOIZE_THRESHOLD`, `a_low`/`a_high`) заданы в единицах АЦП
 /// и согласованы с этим усилением. При замене таблицы тапов — пересчитать пороги.
 pub const FIR_DC_GAIN: f64 = 0.7784;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Усиление КИХ на нулевой частоте должно совпадать с `FIR_DC_GAIN`:
+    /// пороги амплитуд в тракте заданы в единицах АЦП и привязаны к этому числу.
+    #[test]
+    fn fir_dc_gain_matches_taps() {
+        let sum: f64 = FIR_TAPS_M20_N32.iter().sum();
+        assert!((sum - FIR_DC_GAIN).abs() < 1e-4,
+            "Σ h = {sum}, FIR_DC_GAIN = {FIR_DC_GAIN} — таблица тапов и пороги рассогласованы");
+    }
+}

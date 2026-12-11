@@ -81,14 +81,27 @@ where
         ctx.rpm_detection.complex_local_oscillator.phi_het.clear();
         // Переводим грубую частоту вращения из об/мин в Гц (f_het)
         let f_het = match ctx.rpm_detection.capture_mode.f_het {
-            Some(f) if f.is_finite() && f >= 0.0 => f,
+            Some(f) if f.is_finite() && f > 0.0 => f,
             _ => {
                 let f = ctx.raw_rpm / 60.0;
                 if !f.is_finite() || f < 0.0 {
                     ctx.err = Some(err!(self.dbg, "f_het не определена: raw_rpm {}", ctx.raw_rpm));
-                    return  ctx;
+                    return ctx;
                 }
-                ctx.rpm_detection.capture_mode.f_het = Some(f);
+                if f > 0.0 {
+                    ctx.rpm_detection.capture_mode.f_het = Some(f);
+                } else {
+                    // Вал стоит (raw_rpm = 0): гетеродинировать нечего — генерацию
+                    // сигнала пропускаем, ошибки нет (штатное состояние по ТЗ).
+                    // НОЛЬ НЕ КЭШИРУЕМ в capture_mode.f_het — иначе залипание
+                    // навсегда (истина после пуска вне полосы, перезахват
+                    // в окрестности нуля невозможен).
+                    // В публикуемое поле гетеродина пишем Some(0.0) — это сигнал
+                    // «нет вращения» для потребителей: StandardClarification штатно
+                    // обрабатывает его веткой f_het == 0 (сброс окна, без публикации),
+                    ctx.rpm_detection.complex_local_oscillator.f_het = Some(0.0);
+                    return ctx;
+                }
                 f
             }
         };
