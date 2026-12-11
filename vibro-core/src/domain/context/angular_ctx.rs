@@ -1,5 +1,5 @@
 use sal_core::error::Error;
-use crate::{Frame, MirroredBuffer, RpmDetectionCtx};
+use crate::{FSample, Frame, MirroredBuffer, RpmDetectionCtx};
 
 ///
 /// Контейнер для передачи данных между вычислительными шагами
@@ -37,9 +37,31 @@ pub struct AngularCtx {
     pub(crate) err: Option<Error>,
 }
 impl AngularCtx {
-    /// - `f_sample` - Частота дискретизации АЦП.
-    /// - `chunk_size` - Размер выборки, пакета сэмплов, поступающего из АЦП за один раз.
-    pub fn new(f_sample: f64, chunk_size: usize) -> Self {
+    /// * `f_sample` - Частота дискретизации АЦП.
+    /// * `chunk_size` - Размер выборки, пакета сэмплов, поступающего из АЦП за один раз.
+    /// * `factor` - Коэффициент децимации `M` (целое ≥ 1). Понижает частоту
+    ///   внутреннего тракта: `f_sample_dec = f_sample / factor`
+    /// * `f_cutoff` - Частота среза одного ФНЧ полосы слежения, Гц
+    /// * `capture_history_s` - Глубина истории сигнала для режима захвата, секунды (ТЗ: 0.5..2 с).
+    /// * `search_steps` - Число шагов сетки Герцеля в одну сторону от центра (всего точек: 2N+1).
+    /// * `revs_per_window` - Число оборотов вала в окне усреднения δ.
+    /// * `correction_gain` - Доля δ, переносимая в частоту гетеродина за одно окно.
+    ///   Диапазон `0.0..=1.0`; значение `0.0`
+    ///   полностью выключает коррекцию — узел остается чистым измерителем.
+    /// * `min_window_samples` - Минимальная длина окна усреднения в сэмплах.
+    ///   Страховка на высоких оборотах: не дает окну выродиться при больших
+    ///   `f_het` (иначе `dt` в знаменателе оценки δ сжимается, и шум `atan2`
+    ///   взрывает измерение). В рабочем диапазоне 10..100 Гц не активно
+    ///   (4 оборота при 100 Гц — уже 640 сэмплов).
+    /// - `f_cutoff` - Частота среза одного ФНЧ полосы слежения, Гц
+    /// - `capture_history_s` - Глубина истории сигнала для режима захвата, секунды (ТЗ: 0.5..2 с).
+    /// - `search_steps` - Число шагов сетки Герцеля в одну сторону от центра (всего точек: 2N+1).
+    pub fn new(f_sample: FSample<f64>, 
+        chunk_size: usize, factor: usize, 
+        f_cutoff: f64, capture_history_s: f64, 
+        search_steps: usize, revs_per_window: f64, 
+        correction_gain: f64, min_window_samples: usize
+    ) -> Self {
         // Формула вычисления размера выборки `capacity`
         // Чтобы автокорреляция надежно зацепилась за оборотную частоту,
         // в буфере должно лежать минимум 2–3 полных оборота вала.
@@ -53,8 +75,8 @@ impl AngularCtx {
         //      RPMmin — минимальная скорость вращения вала, при которой мы ведем анализ.
         // Для привода 1500: `3 * 320 000 * 60 / 300 => 192 000`
         // Для привода 1500: `3 * 320 000 * 60 / 600 => 96 000`
-        let capacity = (3.0 * f_sample * 60.0 / 200.0).ceil() as usize;
-        log::info!("AngularCtx.new | Буфер автокореляции выбран {capacity} сэмплов. Из расчета на 3 оборота при минимальной частоте вращения 200 RPM и частоте дискретизации {f_sample}");
+        let capacity = (3.0 * f_sample.value() * 60.0 / 200.0).ceil() as usize;
+        log::info!("AngularCtx.new | Буфер автокореляции выбран {capacity} сэмплов. Из расчета на 3 оборота при минимальной частоте вращения 200 RPM и частоте дискретизации {}", f_sample.value());
         Self {
             ac_samples: MirroredBuffer::new(capacity).with_hop_size(capacity / 8),
             samples: Vec::with_capacity(chunk_size),
@@ -65,7 +87,17 @@ impl AngularCtx {
             dt: f64::NAN,
             current_theta: 0.0,
             phases_size: chunk_size,
-            rpm_detection: RpmDetectionCtx::new(f_sample, chunk_size, 20),
+            rpm_detection: RpmDetectionCtx::new(
+                f_sample, 
+                chunk_size,
+                factor,
+                f_cutoff,
+                revs_per_window, 
+                correction_gain, 
+                min_window_samples,
+                capture_history_s,
+                search_steps,
+            ),
             err: None,
         }
     }

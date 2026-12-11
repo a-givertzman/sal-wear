@@ -1,6 +1,8 @@
 use std::ops::{Bound, RangeBounds};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::FSample;
+
 /// Главная конфигурация конвейера обработки вибросигнала.
 /// Инкапсулирует базовые аппаратные константы, параметры сетки и границы фильтров.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -18,6 +20,9 @@ pub struct AnalysisConf {
     pub order_tracking: OrderTrackingConf,
     /// Частотные диапазоны для детекторов.
     pub bands: BandsConf,
+    /// Параметры определения RPM и фазы вала
+    #[serde(default)]
+    pub rpm_detection: RpmDetectionConf
 }
 impl AnalysisConf {
     /// ### Плотность угловой дискретизации (сэмплов на оборот).
@@ -207,6 +212,72 @@ where
         Bound::Excluded(val)
     };
     Ok((start, end))
+}
+
+///
+/// Параметры определения RPM и фазы вала
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RpmDetectionConf {
+    /// Частота дискретизации после децимации, к которой стремимся, Гц.
+    /// Коэффициент децимации M = ⌊f_sample / f_sample_dec_target⌋. По умолчанию 16000.
+    pub f_sample_dec_target_hz: f64,
+    /// |ḟ|_max: максимальная скорость изменения частоты вала, Гц/с.
+    pub max_freq_rate_hz_s: f64,
+    /// τ_net: задержка сетевого RPM, с.
+    pub tau_net_s: f64,
+    /// T_update: период обновления сетевого RPM, с.
+    pub t_update_s: f64,
+    /// |Δf_net|: максимальная ошибка сетевого RPM, Гц.
+    pub delta_f_net_hz: f64,
+    /// B_запас: запас по полосе, Гц.
+    pub band_margin_hz: f64,
+    /// Оборотов вала в окне усреднения δ.
+    pub refinement_revs_per_window: f64,
+    /// Доля δ, переносимая в f_het за окно (0.0 — коррекция выключена).
+    pub refinement_correction_gain: f64,
+    /// Минимальная длина окна уточнения, сэмплов.
+    pub refinement_min_window_samples: usize,
+    /// Глубина истории сигнала для режима захвата, секунды (ТЗ: 0.5..2 с).
+    /// Разрешение по частоте сетки Герцеля ~1/T.
+    pub capture_history_s: f64,
+    /// Число шагов сетки Герцеля в одну сторону от центра (всего точек: 2N+1).
+    pub search_steps: usize,
+}
+impl RpmDetectionConf {
+    /// Коэффициент децимации M = ⌊f_sample / f_sample_dec_target⌋.
+    pub fn decimation_factor(&self, f_sample: FSample<f64>) -> usize {
+        let m = (f_sample.value() / self.f_sample_dec_target_hz).floor() as usize;
+        assert!(m >= 1, "f_sample ({}) меньше целевой f_sample_dec ({})", f_sample.value(), self.f_sample_dec_target_hz);
+        m
+    }
+    /// Полная полоса слежения B, Гц
+    /// B ≥ |ḟ|_max·(τ_net + T_update) + |Δf_net| + B_запас.
+    pub fn tracking_band_hz(&self) -> f64 {
+        let b = self.max_freq_rate_hz_s * (self.tau_net_s + self.t_update_s)
+            + self.delta_f_net_hz + self.band_margin_hz;
+        assert!(b > 0.0); 
+        return b
+    }
+    /// Частота среза одного ФНЧ: B/2.
+    pub fn tracking_cutoff_hz(&self) -> f64 { self.tracking_band_hz() / 2.0 }
+}
+impl Default for RpmDetectionConf {
+    fn default() -> Self {
+        Self { 
+            f_sample_dec_target_hz: 16000.0, 
+            max_freq_rate_hz_s: 2.0, 
+            tau_net_s: 0.5, 
+            t_update_s: 0.5, 
+            delta_f_net_hz: 3.0, 
+            band_margin_hz: 2.0,
+            refinement_revs_per_window: 4.0,
+            refinement_correction_gain: 0.25,
+            refinement_min_window_samples: 64,  
+            capture_history_s: 1.0,
+            search_steps: 10,  
+        }
+    }
 }
 
 ///
