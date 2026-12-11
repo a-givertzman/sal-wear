@@ -46,7 +46,7 @@ fn order_features_filter_stationary_test() {
         adc:
             sample-rate-hz: {F_SAMPLE}
             chunk-size: 512
-            ds-offset: 2047.5
+            dc-offset: 2047.5
         analysis:
             order-tracking:
                 max-order: 100
