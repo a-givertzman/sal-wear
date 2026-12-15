@@ -53,15 +53,24 @@ impl ImbContext {
         let filters = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|order| {
             // Идентификатор зоны для хранения в retain
             let order_id = format!("{order}x");
-            // Скорость старения процесса
-            let q = 1e-7;
+            // Скорость старения процесса за 1 секунду.
+            // Эквивалент прежнего q = 1e-7/измерение при номинальном шаге t_step ≈ 4.65 с
+            // (128 оборотов при 1650 RPM). Пересчёт: q_time = q / t_step.
+            // Поведение фильтра совпадает со старым на 1650 RPM и становится
+            // одинаковым в секундах на любых оборотах.
+            let t_step_nom = 4.65;
+            let q_time = 1e-7 / t_step_nom;
+            // Выдержка подтверждения тренда перед публикацией в history (секунды).
+            // 3 суток: случайный всплеск/переходный процесс не должен попадать в history.
+            // Значение — до утверждения ТЗ, поменять здесь.
+            let history_hold_s = 3.0 * 24.0 * 3600.0;
             let retained: Retained = retain.get(&order_id).unwrap_or(Retained::default());
             // Полуширина захвата в долях порядка (Для плавающих режимов ±0.05..±0.1 порядка).
             let half_width = 0.05;
-            KalmanFilter::new(parent.as_ref(), &order_id, q, 0.01, retained, retain.clone(),
+            KalmanFilter::new(parent.as_ref(), &order_id, q_time, 0.01, history_hold_s, retained, retain.clone(),
                 OrderZone::new(Order(order), half_width, 3, n_fft, samples_per_rev),
                 ShortSigma::new(
-                    10, 
+                    10.0 * t_step_nom, // эквивалент старых 10 измерений, окно в секундах
                     retained.x_hat,
                 ),
             )
@@ -81,23 +90,22 @@ impl ImbContext {
             err: None,
         }
     }
-    /// Constructor for testing `WINDOW` and `q` parameters
+    /// Constructor for testing `window_sec`, `q_time` and `history_hold_s` parameters
     #[cfg(test)]
-    pub fn new_with_params(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, window: usize, q: f64) -> Self {
+    pub fn new_with_params(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, window_sec: f64, q_time: f64, history_hold_s: f64) -> Self {
         let parent = parent.as_ref();
         // TODO: Исправить размер, он должен быть равен предполагаемому количеству углов исходя из размера входной выборки и максимальных оборотов
         let capacity = n_fft;
         let filters = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|order| {
             // Идентификатор зоны для хранения в retain
             let order_id = format!("{order}x");
-            // Скорость старения процесса
             let retained: Retained = retain.get(&order_id).unwrap_or(Retained::default());
             // Полуширина захвата в долях порядка (Для плавающих режимов ±0.05..±0.1 порядка).
             let half_width = 0.05;
-            KalmanFilter::new(&parent, &order_id, q, 0.01, retained, retain.clone(),
+            KalmanFilter::new(&parent, &order_id, q_time, 0.01, history_hold_s, retained, retain.clone(),
                 OrderZone::new(Order(order), half_width, 3, n_fft, samples_per_rev),
                 ShortSigma::new(
-                    window, 
+                    window_sec,
                     retained.x_hat,
                 ),
             )

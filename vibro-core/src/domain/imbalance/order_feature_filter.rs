@@ -49,8 +49,13 @@ where
             return ctx.pass_err(&self.dbg, "eval");
         }
         let start_phase = self.start_phase(ctx.total_phase);
+        // Метка времени АЦП-кадра, unix-секунды, дробные. FFT-окно закрывается
+        // по оборотам вала, поэтому реальный шаг между вызовами filter.eval
+        // плавает (1.28…12.8 с): dt, окна ShortSigma и выдержка history
+        // считаются по этой метке, а не по номиналу и не по Utc::now().
+        let now_ts = ctx.frame.ts.timestamp_millis() as f64 / 1000.0;
         for filter in ctx.filters.iter() {
-            if let Some(rms) = filter.eval(&ctx.fft_window) {
+            if let Some(rms) = filter.eval(&ctx.fft_window, now_ts) {
                 let ix = filter.order_index();
                 let fft_val = ctx.fft_window[ix];
                 let local_phase = f64::atan2(fft_val.im as f64, fft_val.re as f64);
