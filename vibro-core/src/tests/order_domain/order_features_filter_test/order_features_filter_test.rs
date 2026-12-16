@@ -12,6 +12,7 @@ use rustfft::num_complex::Complex;
 use sal_core::dbg::Dbg;
 use sal_sync::services::Service;
 use std::sync::Arc;
+use chrono::{Duration, Utc};
 /// Шаг времени фильтра Калмана (не кадр АЦП!).
 /// fft_turns = next_pow2(ceil(1 / order_resolution))
 /// f_step = rpm / (60 * fft_turns)   [шагов/с]
@@ -59,7 +60,6 @@ fn order_features_filter_stationary_test() {
     )).unwrap();
     let target_bin_idx = (TARGET_ORDER * conf.analysis.fft_turns() as f64).round() as usize;
     let num_bins = conf.analysis.n_fft() / 2;
-    let amplitude_factor = 2f64.sqrt() / conf.analysis.n_fft() as f64;
     // ===================== КОНФИГУРАЦИЯ ПОМЕХ =====================
     let mut spectrum_model = SpectrumModel::new(A0, total_frames, target_bin_idx, num_bins, trend_multiplier, 0.0);
     // Короткий пуск на целевом бине
@@ -90,21 +90,33 @@ fn order_features_filter_stationary_test() {
     let order_features_filter = OrderFeatureFilter::new(&dbg, conf.analysis.n_fft(), 0.02454, Pass::new());
     let retain = Arc::new(Retain::mock(&dbg, []));
     retain.run().unwrap();
+    // Параметры фильтра переведены во временную область:
+    // window_sec/q_time — эквиваленты старых WINDOW/Q при шаге t_step,
+    // history_hold_s = 0.0 — выдержка отключена, публикации как раньше
+    // (иначе assert'ы про момент срабатывания сломались бы на выдержке).
+    let window_sec = WINDOW as f64 * t_step;
+    let q_time = Q / t_step;
     let mut i_ctx = ImbContext::new_with_params(
         &dbg,
         conf.analysis.samples_per_rev(),
         conf.analysis.n_fft(),
         conf.adc.chunk_size,
         retain.clone(),
-        WINDOW,
-        Q,
+        window_sec,
+        q_time,
+        0.0,
     );
     // Единственный результат — все реальные срабатывания saving_threshold
     let mut result: Vec<(u64, f64)> = Vec::new();
     let mut all_order_ids: Vec<String> = Vec::new(); // для проверки 1 — собираем ВСЕ order_id, что вообще срабатывали
+    let t0 = Utc::now();
     for i in 0..total_frames {
         spectrum_model.generate_frame(i, &mut fft_window);
         i_ctx.fft_window = fft_window;
+        // Метка времени кадра — без неё фильтры видели бы dt = DEFAULT_DT_SEC
+        // на каждом вызове (last_ts инициализирован нулём), и вся временнАя
+        // нормировка считалась бы по номиналу, а не по симулируемому времени.
+        Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((i as f64 * t_step * 1000.0) as i64);
         i_ctx = order_features_filter.eval(i_ctx);
         fft_window = i_ctx.fft_window;
         for feat in &i_ctx.features {
@@ -150,5 +162,208 @@ fn order_features_filter_stationary_test() {
         last_frame={last_frame}, expected≈{expected_trigger_frame} (допуск ±{tolerance_frames}). \
         Вероятно, момент спровоцирован помехой, а не честным накоплением тренда.",
         SAVING_THRESHOLD * 100.0
+    );
+}
+
+/// ## Тест: поведение фильтра не зависит от шага измерений (dt-инвариантность)
+///
+/// Один и тот же сигнал (линейный дрейф +2% + детерминированный шум) подаётся
+/// дважды: с шагом dt_fast = 1.28 с (как на 6000 RPM) и dt_slow = 12.8 с
+/// (как на 600 RPM). Если q_time/window_sec заданы в секундах, фильтр должен
+/// выдать одинаковый итог в пересчёте на время. Ловит ошибки перевода
+/// единиц: если кто-то снова привяжет параметр к числу измерений,
+/// траектории разойдутся в 10 раз по скорости реакции.
+#[test]
+fn order_features_filter_dt_invariance_test() {
+    let dbg = Dbg::own("OrderFeaturesFilter-dt-invariance-test");
+    // ===================== МАСШТАБ =====================
+    const ORDER_RESOLUTION: f64 = 0.01;
+    const RPM: f64 = 1650.0;
+    const A0: f64 = 200.0;
+    const TOTAL_SEC: f64 = 30_000.0; // ~8.3 часа симулируемого времени
+    const WINDOW: usize = 10000;     // те же настройки, что в основном тесте
+    const Q: f64 = 1e-15;
+    const F_SAMPLE: u64 = 320_000;
+    let t_step = compute_t_step(ORDER_RESOLUTION, RPM);
+    let window_sec = WINDOW as f64 * t_step;
+    let q_time = Q / t_step;
+    let conf: Conf = serde_yaml::from_str(&format!(
+        r#"
+        adc:
+            sample-rate-hz: {F_SAMPLE}
+            chunk-size: 512
+            dc-offset: 2047.5
+        analysis:
+            order-tracking:
+                max-order: 100
+                order-resolution: {ORDER_RESOLUTION}
+            bands:
+                low-order: 0.5..5.0
+                mid-hz: ..5000
+                high-hz: 5000..10000
+    "#
+    )).unwrap();
+    let target_bin_idx = (1.0 * conf.analysis.fft_turns() as f64).round() as usize;
+    let num_bins = conf.analysis.n_fft() / 2;
+    // Детерминированный LCG-шум (без внешнего rand-крейта): повторяем в обоих прогонах
+    let lcg = |i: u64| -> f64 {
+        let v = (i.wrapping_mul(2654435761) % 10_000) as f64 / 10_000.0; // 0..1
+        v - 0.5 // ±0.5
+    };
+    // Амплитуда целевого бина как функция времени: дрейф +2% за тест + шум ±0.2%
+    let amp_at = |t_sec: f64, i: u64| -> f32 {
+        (A0 * (1.0 + 0.02 * t_sec / TOTAL_SEC) + 0.002 * A0 * lcg(i)) as f32
+    };
+    // Прогон: dt задаётся метками frame.ts, последнее опубликованное rms для "1x"
+    let run = |dt: f64| -> (usize, f64) {
+        let order_features_filter = OrderFeatureFilter::new(&dbg, conf.analysis.n_fft(), 0.02454, Pass::new());
+        let retain = Arc::new(Retain::mock(&dbg, []));
+        retain.run().unwrap();
+        let mut i_ctx = ImbContext::new_with_params(
+            &dbg,
+            conf.analysis.samples_per_rev(),
+            conf.analysis.n_fft(),
+            conf.adc.chunk_size,
+            retain.clone(),
+            window_sec,
+            q_time,
+            0.0,
+        );
+        let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
+        let n_steps = (TOTAL_SEC / dt) as u64;
+        let t0 = Utc::now();
+        let mut count = 0usize;
+        let mut last_rms = 0.0;
+        for i in 0..n_steps {
+            let amp = amp_at(i as f64 * dt, i);
+            fft_window.clear();
+            for b in 0..num_bins {
+                fft_window.push(Complex { re: if b == target_bin_idx { amp } else { 0.0 }, im: 0.0 });
+            }
+            i_ctx.fft_window = fft_window.clone();
+            Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((i as f64 * dt * 1000.0) as i64);
+            i_ctx = order_features_filter.eval(i_ctx);
+            for feat in &i_ctx.features {
+                if feat.order_id == "1x" {
+                    count += 1;
+                    last_rms = feat.rms.0;
+                }
+            }
+        }
+        (count, last_rms)
+    };
+    let (count_fast, rms_fast) = run(1.28);  // как 6000 RPM
+    let (count_slow, rms_slow) = run(12.8);  // как 600 RPM
+    // Число публикаций может отличаться на долю выборки (разная дискретность),
+    // но не на порядок: оба фильтра должны видеть один и тот же дрейф
+    assert!(
+        count_slow as f64 >= count_fast as f64 * 0.5 && count_slow as f64 <= count_fast as f64 * 2.0,
+        "число публикаций разошлось: fast={count_fast}, slow={count_slow} — фильтр зависит от dt"
+    );
+    // Итоговое значение тренда — главная проверка: совпадает в пересчёте на время
+    let rel_diff = (rms_fast - rms_slow).abs() / rms_fast.abs().max(1e-12);
+    assert!(
+        rel_diff < 0.005,
+        "итоговые тренды разошлись на {:.2}% (> 0.5%): fast={rms_fast}, slow={rms_slow} — нормировка по времени не работает",
+        rel_diff * 100.0
+    );
+}
+
+/// ## Тест: выдержка публикации в history (history_hold_s, секунды реального времени)
+///
+/// Ступенька +5% на целевом бине (порог saving_threshold = 1%). При выдержке
+/// 1 сутки публикаций быть НЕ должно, пока ступенька не продержалась сутки
+/// реального времени (по меткам frame.ts). Ловит: (а) выдержку «по числу
+/// измерений» вместо секунд — тогда при другом dt тест дал бы другой результат;
+/// (б) случайную публикацию триггера без выдержки.
+#[test]
+fn order_features_filter_history_hold_test() {
+    let dbg = Dbg::own("OrderFeaturesFilter-history-hold-test");
+    const ORDER_RESOLUTION: f64 = 0.01;
+    const RPM: f64 = 1650.0;
+    const A0: f64 = 200.0;
+    const F_SAMPLE: u64 = 320_000;
+    const WINDOW: usize = 10000;
+    const Q: f64 = 1e-15;
+    const HOLD_S: f64 = 86_400.0; // 1 сутки выдержки
+    const STEP_AFTER_S: f64 = 43_200.0; // ступенька в середине первых суток
+    const DT: f64 = 4.65;
+    let t_step = compute_t_step(ORDER_RESOLUTION, RPM);
+    let conf: Conf = serde_yaml::from_str(&format!(
+        r#"
+        adc:
+            sample-rate-hz: {F_SAMPLE}
+            chunk-size: 512
+            dc-offset: 2047.5
+        analysis:
+            order-tracking:
+                max-order: 100
+                order-resolution: {ORDER_RESOLUTION}
+            bands:
+                low-order: 0.5..5.0
+                mid-hz: ..5000
+                high-hz: 5000..10000
+    "#
+    )).unwrap();
+    let target_bin_idx = (1.0 * conf.analysis.fft_turns() as f64).round() as usize;
+    let num_bins = conf.analysis.n_fft() / 2;
+    // Прогон от 0 до total_s секунд. Ступенька +5% в момент STEP_AFTER_S.
+    // Возвращает число публикаций "1x".
+    let run = |history_hold_s: f64, total_s: f64| -> usize {
+        let order_features_filter = OrderFeatureFilter::new(&dbg, conf.analysis.n_fft(), 0.02454, Pass::new());
+        let retain = Arc::new(Retain::mock(&dbg, []));
+        retain.run().unwrap();
+        let mut i_ctx = ImbContext::new_with_params(
+            &dbg,
+            conf.analysis.samples_per_rev(),
+            conf.analysis.n_fft(),
+            conf.adc.chunk_size,
+            retain.clone(),
+            WINDOW as f64 * t_step,
+            Q / t_step,
+            history_hold_s,
+        );
+        let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
+        let n_steps = (total_s / DT) as u64;
+        let t0 = Utc::now();
+        let mut count = 0usize;
+        for i in 0..n_steps {
+            let t = i as f64 * DT;
+            let amp = if t >= STEP_AFTER_S { A0 * 1.05 } else { A0 };
+            fft_window.clear();
+            for b in 0..num_bins {
+                fft_window.push(Complex { re: if b == target_bin_idx { amp as f32 } else { 0.0 }, im: 0.0 });
+            }
+            i_ctx.fft_window = fft_window.clone();
+            Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((t * 1000.0) as i64);
+            i_ctx = order_features_filter.eval(i_ctx);
+            for feat in &i_ctx.features {
+                if feat.order_id == "1x" {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    // 1. Ступенька просуществовала 0.9 суток < выдержки 1 сутки → публикаций нет.
+    //    (До ступеньки сигнал константен — триггера нет; первичное сохранение
+    //    возвращает None по построению.)
+    let count_short = run(HOLD_S, STEP_AFTER_S + 0.9 * HOLD_S);
+    assert_eq!(
+        count_short, 0,
+        "публикация появилась раньше выдержки {HOLD_S} с: ступенька просуществовала 0.9 суток"
+    );
+    // 2. Ступенька просуществовала 1.3 суток > выдержки → ровно одна публикация
+    //    (триггер сработал один раз, выдержка сгорела после публикации).
+    let count_long = run(HOLD_S, STEP_AFTER_S + 1.3 * HOLD_S);
+    assert!(
+        count_long >= 1,
+        "публикация не появилась после выдержки: ступенька просуществовала 1.3 суток"
+    );
+    // 3. Контроль: выдержка 0.0 — старое поведение, публикация сразу после триггера.
+    let count_zero = run(0.0, STEP_AFTER_S + 10.0 * DT);
+    assert!(
+        count_zero >= 1,
+        "history_hold_s = 0 должен публиковать сразу после триггера"
     );
 }
