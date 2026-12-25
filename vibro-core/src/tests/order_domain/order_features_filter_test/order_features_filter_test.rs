@@ -104,7 +104,10 @@ fn order_features_filter_stationary_test() {
         retain.clone(),
         window_sec,
         q_time,
-        0.0,
+        0.0,   // sigma_min_rel: как было при калибровке теста (без пола)
+        0.01,  // saving_threshold: как было при калибровке теста
+        0.0,   // history_hold_s = 0.0 — выдержка отключена, публикации как раньше
+        t_step,
     );
     // Единственный результат — все реальные срабатывания saving_threshold
     let mut result: Vec<(u64, f64)> = Vec::new();
@@ -113,7 +116,8 @@ fn order_features_filter_stationary_test() {
     for i in 0..total_frames {
         spectrum_model.generate_frame(i, &mut fft_window);
         i_ctx.fft_window = fft_window;
-        // Метка времени кадра — без неё фильтры видели бы dt = DEFAULT_DT_SEC
+        i_ctx.fft_updated = true; // тест подменяет fft_window напрямую, признак обновления ставим вручную
+        // Метка времени кадра — без неё фильтры видели бы dt = default_dt_sec
         // на каждом вызове (last_ts инициализирован нулём), и вся временнАя
         // нормировка считалась бы по номиналу, а не по симулируемому времени.
         Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((i as f64 * t_step * 1000.0) as i64);
@@ -227,7 +231,10 @@ fn order_features_filter_dt_invariance_test() {
             retain.clone(),
             window_sec,
             q_time,
-            0.0,
+            0.0,   // sigma_min_rel: как было при калибровке теста (без пола)
+            0.01,  // saving_threshold: как было при калибровке теста
+            0.0,   // history_hold_s = 0.0 — сравнение старого поведения
+            t_step,
         );
         let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
         let n_steps = (TOTAL_SEC / dt) as u64;
@@ -240,7 +247,9 @@ fn order_features_filter_dt_invariance_test() {
             for b in 0..num_bins {
                 fft_window.push(Complex { re: if b == target_bin_idx { amp } else { 0.0 }, im: 0.0 });
             }
-            i_ctx.fft_window = fft_window.clone();
+            // Буфер переиспользуем через swap вместо копирования ~128 КБ на шаг
+            std::mem::swap(&mut i_ctx.fft_window, &mut fft_window);
+            i_ctx.fft_updated = true; // тест подменяет fft_window напрямую, признак ставим вручную
             Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((i as f64 * dt * 1000.0) as i64);
             i_ctx = order_features_filter.eval(i_ctx);
             for feat in &i_ctx.features {
@@ -321,7 +330,10 @@ fn order_features_filter_history_hold_test() {
             retain.clone(),
             WINDOW as f64 * t_step,
             Q / t_step,
+            0.0,   // sigma_min_rel: как было при калибровке теста (без пола)
+            0.01,  // saving_threshold: как было при калибровке теста
             history_hold_s,
+            DT,
         );
         let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
         let n_steps = (total_s / DT) as u64;
@@ -334,7 +346,9 @@ fn order_features_filter_history_hold_test() {
             for b in 0..num_bins {
                 fft_window.push(Complex { re: if b == target_bin_idx { amp as f32 } else { 0.0 }, im: 0.0 });
             }
-            i_ctx.fft_window = fft_window.clone();
+            // Буфер переиспользуем через swap вместо копирования ~128 КБ на шаг
+            std::mem::swap(&mut i_ctx.fft_window, &mut fft_window);
+            i_ctx.fft_updated = true; // тест подменяет fft_window напрямую, признак ставим вручную
             Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((t * 1000.0) as i64);
             i_ctx = order_features_filter.eval(i_ctx);
             for feat in &i_ctx.features {
@@ -354,16 +368,149 @@ fn order_features_filter_history_hold_test() {
         "публикация появилась раньше выдержки {HOLD_S} с: ступенька просуществовала 0.9 суток"
     );
     // 2. Ступенька просуществовала 1.3 суток > выдержки → ровно одна публикация
-    //    (триггер сработал один раз, выдержка сгорела после публикации).
+    //    (триггер сработал один раз, выдержка сгорела после публикации, baseline обновился).
     let count_long = run(HOLD_S, STEP_AFTER_S + 1.3 * HOLD_S);
-    assert!(
-        count_long >= 1,
-        "публикация не появилась после выдержки: ступенька просуществовала 1.3 суток"
+    assert_eq!(
+        count_long, 1,
+        "ожидалась ровно одна публикация после выдержки: ступенька просуществовала 1.3 суток, получено {count_long}"
     );
-    // 3. Контроль: выдержка 0.0 — старое поведение, публикация сразу после триггера.
-    let count_zero = run(0.0, STEP_AFTER_S + 10.0 * DT);
-    assert!(
-        count_zero >= 1,
-        "history_hold_s = 0 должен публиковать сразу после триггера"
+    // 3. Контроль: выдержка 0.0 — публикация сразу при триггере, без ожидания.
+    //    Q увеличен, чтобы фильтр отслеживал ступеньку за десятки шагов: при
+    //    микроскопическом Q = 1e-15 адаптивный gate закрывал бы отклик на недели.
+    let count_zero = {
+        let order_features_filter = OrderFeatureFilter::new(&dbg, conf.analysis.n_fft(), 0.02454, Pass::new());
+        let retain = Arc::new(Retain::mock(&dbg, []));
+        retain.run().unwrap();
+        // Q = 2.5e-7: постоянная времени фильтра ~10³ шагов, ступенька отслеживается
+        let mut i_ctx = ImbContext::new_with_params(
+            &dbg,
+            conf.analysis.samples_per_rev(),
+            conf.analysis.n_fft(),
+            conf.adc.chunk_size,
+            retain.clone(),
+            WINDOW as f64 * t_step,
+            2.5e-7,
+            0.005, // sigma_min_rel — пол измерения как в проде
+            0.01,  // saving_threshold
+            0.0,   // history_hold_s = 0.0 — публикация сразу при триггере
+            DT,
+        );
+        let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
+        let n_steps = ((STEP_AFTER_S + 8.0 * 3600.0) / DT) as u64; // ступенька + 8 часов
+        let t0 = Utc::now();
+        let mut count = 0usize;
+        for i in 0..n_steps {
+            let t = i as f64 * DT;
+            let amp = if t >= STEP_AFTER_S { A0 * 1.05 } else { A0 };
+            fft_window.clear();
+            for b in 0..num_bins {
+                fft_window.push(Complex { re: if b == target_bin_idx { amp as f32 } else { 0.0 }, im: 0.0 });
+            }
+            std::mem::swap(&mut i_ctx.fft_window, &mut fft_window);
+            i_ctx.fft_updated = true;
+            Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((t * 1000.0) as i64);
+            i_ctx = order_features_filter.eval(i_ctx);
+            for feat in &i_ctx.features {
+                if feat.order_id == "1x" {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    assert_eq!(
+        count_zero, 1,
+        "history_hold_s = 0 должен публиковать сразу после триггера (ровно один раз), получено {count_zero}"
     );
+}
+/// ## Тест: кадры с не обновлённым FFT-окном не доходят до фильтров Калмана
+///
+/// Реальная схема вызовов конвейера: OrderSpectrum обновляет `fft_window` раз в
+/// 128 оборотов вала, а OrderFeatureFilter вызывается на каждом кадре АЦП (1.6 мс).
+/// Пока `fft_updated` не выставлен, фильтры обрабатывать не должны: иначе одно
+/// и то же измерение учитывалось бы сотни раз, а dt обнулялся бы до 1.6 мс.
+/// Ступенька, поданная только на «протухшем» окне, в history не попадает.
+#[test]
+fn order_features_filter_stale_window_not_processed_test() {
+    let dbg = Dbg::own("OrderFeaturesFilter-stale-window-test");
+    const ORDER_RESOLUTION: f64 = 0.01;
+    const RPM: f64 = 1650.0;
+    const A0: f64 = 200.0;
+    const F_SAMPLE: u64 = 320_000;
+    const WINDOW: usize = 10000;
+    const DT: f64 = 4.65;
+    let t_step = compute_t_step(ORDER_RESOLUTION, RPM);
+    let conf: Conf = serde_yaml::from_str(&format!(
+        r#"
+        adc:
+            sample-rate-hz: {F_SAMPLE}
+            chunk-size: 512
+            dc-offset: 2047.5
+        analysis:
+            order-tracking:
+                max-order: 100
+                order-resolution: {ORDER_RESOLUTION}
+            bands:
+                low-order: 0.5..5.0
+                mid-hz: ..5000
+                high-hz: 5000..10000
+    "#
+    )).unwrap();
+    let target_bin_idx = (1.0 * conf.analysis.fft_turns() as f64).round() as usize;
+    let num_bins = conf.analysis.n_fft() / 2;
+    let order_features_filter = OrderFeatureFilter::new(&dbg, conf.analysis.n_fft(), 0.02454, Pass::new());
+    let retain = Arc::new(Retain::mock(&dbg, []));
+    retain.run().unwrap();
+    // history_hold_s = 0.0 — любое видимое фильтрами изменение публикуется сразу.
+    // q_time = 2.5e-7 и пол σ_min = 0.5%: фильтр отслеживает ступеньку за один
+    // шаг (иначе, при микроскопическом q, адаптивный gate держал бы ворота
+    // закрытыми, и ступенька не опубликовалась бы за разумное время теста).
+    let mut i_ctx = ImbContext::new_with_params(
+        &dbg,
+        conf.analysis.samples_per_rev(),
+        conf.analysis.n_fft(),
+        conf.adc.chunk_size,
+        retain.clone(),
+        WINDOW as f64 * t_step,
+        2.5e-7,
+        0.005, // sigma_min_rel — пол измерения как в проде
+        0.01,  // saving_threshold
+        0.0,   // history_hold_s = 0.0
+        DT,
+    );
+    let mut fft_window: Vec<Complex<f32>> = Vec::with_capacity(num_bins);
+    let t0 = Utc::now();
+    let mut total_features = 0usize;
+    let mut step = |i_ctx: ImbContext, fft_window: &mut Vec<Complex<f32>>, amp: f64, ts_offset_s: f64, fft_updated: bool| -> (ImbContext, usize) {
+        fft_window.clear();
+        for b in 0..num_bins {
+            fft_window.push(Complex { re: if b == target_bin_idx { amp as f32 } else { 0.0 }, im: 0.0 });
+        }
+        let mut i_ctx = i_ctx;
+        std::mem::swap(&mut i_ctx.fft_window, fft_window);
+        i_ctx.fft_updated = fft_updated;
+        Arc::make_mut(&mut i_ctx.frame).ts = t0 + Duration::milliseconds((ts_offset_s * 1000.0) as i64);
+        let i_ctx = order_features_filter.eval(i_ctx);
+        let count = i_ctx.features.len();
+        (i_ctx, count)
+    };
+    // 1. Окно с амплитудой 100 и признаком обновления — первичная инициализация фильтров
+    let (ctx, n) = step(i_ctx, &mut fft_window, A0, 0.0, true);
+    i_ctx = ctx;
+    total_features += n;
+    assert_eq!(total_features, 0, "первый вызов не должен ничего публиковать");
+    // 2. Амплитуда изменилась на диске теста, но окно НЕ обновилось — фильтры не трогаем
+    let (ctx, n) = step(i_ctx, &mut fft_window, A0 * 1.05, DT, false);
+    i_ctx = ctx;
+    total_features += n;
+    assert_eq!(total_features, 0, "ступенька на протухшем окне попала в history");
+    // 3. Возврат к 100 с честным признаком обновления — фильтры по-прежнему видят 100
+    let (ctx, n) = step(i_ctx, &mut fft_window, A0, 2.0 * DT, true);
+    i_ctx = ctx;
+    total_features += n;
+    assert_eq!(total_features, 0, "фильтры обработали данные, которых не было в fft_window");
+    // 4. Контроль: честная ступенька +105% с обновлением — ровно одна публикация
+    let (_, n) = step(i_ctx, &mut fft_window, A0 * 1.05, 3.0 * DT, true);
+    total_features += n;
+    assert_eq!(total_features, 1, "честная ступенька не опубликовалась ровно один раз");
 }

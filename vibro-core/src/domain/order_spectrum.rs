@@ -81,6 +81,9 @@ where
                 }
             }
             self.fft.process(&mut ctx.fft_window);
+            // Сигнал OrderFeatureFilter, что fft_window обновлён: фильтры Калмана
+            // обрабатывают спектр только по этому признаку, а не на каждом кадре АЦП.
+            ctx.fft_updated = true;
         }
         ctx
     }
