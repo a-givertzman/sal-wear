@@ -101,8 +101,8 @@ where
         let df = half_window / (steps as f64);
         // Аллоцируем массив под амплитуды на сетке
         let total_points = steps * 2 + 1;
-        let mut amplitudes: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
-        let mut frequencies: SmallVec<[f64; 512]> = smallvec![0f64; total_points];
+        let mut amplitudes: SmallVec<f64, 512> = SmallVec::inline_with_length([0f64; 512], total_points);
+        let mut frequencies: SmallVec<f64, 512> = SmallVec::inline_with_length([0f64; 512], total_points);
         // 1. Сканируем сетку частот вокруг f_center
         for i in 0..total_points {
             let offset_idx = (i as f64) - (steps as f64);

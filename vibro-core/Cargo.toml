@@ -1,6 +1,6 @@
 [package]
 name = "vibro-core"
-version = "0.1.0"
+version = "0.1.1-beta1"
 edition = "2024"
 
 [dependencies]
@@ -18,7 +18,7 @@ sal-sync = { workspace = true }
 # For strings & types
 function_name = "^0.3"
 pretty-type-name = "^1.0"
-pretty-name = "^0.4"
+pretty-name = "^1.0"
 
 #
 # Date & Time
@@ -35,7 +35,7 @@ postcard = { version = "^1.1", features = ["alloc", "use-std"]}
 # Collections
 foldhash = "^0.2"
 scc = "^3.8"
-smallvec = "^1.16"
+smallvec = "^2.0"
 
 #
 # Math
