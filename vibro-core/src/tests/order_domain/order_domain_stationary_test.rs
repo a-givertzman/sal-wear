@@ -58,7 +58,7 @@ fn order_domain_stationary_test() {
     let mut udp = Udp::new(chunk_size, conf.adc.sample_rate_hz, freqs.clone());
     let mut results: Vec<Vec<f64>> = freqs.iter().map(|_| vec![]).collect();
     let retain = Arc::new(Retain::mock(&dbg, []));
-    let mut i_ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.n_fft(), chunk_size, retain);
+    let mut i_ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.n_fft(), chunk_size, retain, &conf.analysis.kalman);
     let fft_size = 4096;
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(fft_size);

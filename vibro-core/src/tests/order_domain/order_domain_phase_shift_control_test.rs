@@ -102,7 +102,7 @@ fn order_domain_phase_shift_test() {
             ),
         );
         let retain = Arc::new(Retain::mock(&dbg, []));
-        let mut i_ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.fft_turns(), chunk_size, retain);
+        let mut i_ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.fft_turns(), chunk_size, retain, &conf.analysis.kalman);
         ctx.current_theta = 0.0;
         let mut udp = Udp::new(chunk_size, conf.adc.sample_rate_hz, freqs.clone());
         let (new_ctx, new_i_ctx, chunks_needed) = full_signal_simulation(

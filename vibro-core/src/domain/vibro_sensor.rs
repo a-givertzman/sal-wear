@@ -102,7 +102,16 @@ where
             conf.analysis.rpm_detection.refinement_correction_gain,
             conf.analysis.rpm_detection.refinement_min_window_samples,
         )); // VORZHEV Z.A. 13.10.2026
-        let low_range_ctx = Cell::new(ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.n_fft(), conf.adc.chunk_size, retain.clone()));
+        let low_range_ctx = Cell::new(
+            ImbContext::new(
+                &dbg, 
+                conf.analysis.samples_per_rev(), 
+                conf.analysis.n_fft(), 
+                conf.adc.chunk_size, 
+                retain.clone(), 
+                &conf.analysis.kalman
+            )
+        );
         Ok(Self {
             angular: AngularGrid::new(&dbg, conf.adc.chunk_size,
                 Autocorrelation::new(&dbg,

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use crate::{DiagFeatures, DiagnosticResult, Order, OrderZone, Phase, Retain, Retained, Rpm, ShortSigma, num_complex::Complex};
+use crate::{DiagFeatures, DiagnosticResult, KalmanConf, Order, OrderZone, Phase, Retain, Retained, Rpm, ShortSigma, num_complex::Complex};
 use sal_core::error::Error;
 use crate::{Frame, KalmanFilter, LowPassSignalCtx, MirroredBuffer};
 
@@ -28,6 +28,12 @@ pub struct ImbContext {
     /// Буфер результатов FFT (OrderSpectrum).
     /// Первая его половина комплексный спектр амплитуд и фаз порядков от `0X` до `32X` с шагом ≈ 0.0078X.
     pub fft_window: Vec<Complex<f32>>,
+    /// Признак того, что OrderSpectrum на этом проходе обновил `fft_window` новым
+    /// результатом FFT. OrderFeatureFilter обрабатывает фильтры Калмана только при
+    /// установленном флаге: FFT-окно закрывается раз в 128 оборотов, а кадры АЦП
+    /// приходят каждые 1.6 мс — повторная обработка одного спектра искажала бы
+    /// dt-нормировку и многократно учитывала бы одно измерение.
+    pub fft_updated: bool,
 
     /// Фильтры накопления изменений гармоник исследуемых дефектов (0.5x, 1.0x, 1.5x, 2.0x, 2.5x, 3.0x)
     pub filters: Vec<KalmanFilter>,
@@ -46,22 +52,23 @@ impl ImbContext {
     /// - `n_fft` - Размер буфера FFT (из конфига).
     /// - `chunk_size` - размер пакета данных, поступающего из АЦП за один раз.
     /// - `retain` - Инструмент хранения пар Key-Value на диске.
-    pub fn new(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>) -> Self {
+    /// - `kalman` - Параметры банка фильтров Калмана (секция `kalman:` конфига).
+    pub fn new(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, kalman: &KalmanConf) -> Self {
         // TODO: Исправить размер, он должен быть равен предполагаемому количеству углов исходя из размера входной выборки и максимальных оборотов
         let capacity = n_fft;
         log::debug!("{}.new | n_fft: {n_fft}", crate::me::<Self>());
         let filters = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|order| {
             // Идентификатор зоны для хранения в retain
             let order_id = format!("{order}x");
-            // Скорость старения процесса
-            let q = 1e-7;
             let retained: Retained = retain.get(&order_id).unwrap_or(Retained::default());
             // Полуширина захвата в долях порядка (Для плавающих режимов ±0.05..±0.1 порядка).
             let half_width = 0.05;
-            KalmanFilter::new(parent.as_ref(), &order_id, q, 0.01, retained, retain.clone(),
+            KalmanFilter::new(parent.as_ref(), &order_id,
+                kalman.q_time, kalman.saving_threshold, kalman.history_hold_s,
+                kalman.sigma_min_rel, kalman.default_dt_sec, retained, retain.clone(),
                 OrderZone::new(Order(order), half_width, 3, n_fft, samples_per_rev),
                 ShortSigma::new(
-                    10, 
+                    kalman.window_sec,
                     retained.x_hat,
                 ),
             )
@@ -75,29 +82,31 @@ impl ImbContext {
             total_phase: Phase(0.0),
             fft_buff: MirroredBuffer::new(n_fft),
             fft_window: Vec::with_capacity(n_fft),
+            fft_updated: false,
             filters,
             features: vec![],
             results: vec![],
             err: None,
         }
     }
-    /// Constructor for testing `WINDOW` and `q` parameters
+    /// Constructor for testing `window_sec`, `q_time`, `sigma_min_rel`,
+    /// `saving_threshold` and `history_hold_s` parameters
     #[cfg(test)]
-    pub fn new_with_params(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, window: usize, q: f64) -> Self {
+    pub fn new_with_params(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, window_sec: f64, q_time: f64, sigma_min_rel: f64, saving_threshold: f64, history_hold_s: f64, default_dt_sec: f64) -> Self {
         let parent = parent.as_ref();
         // TODO: Исправить размер, он должен быть равен предполагаемому количеству углов исходя из размера входной выборки и максимальных оборотов
         let capacity = n_fft;
         let filters = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|order| {
             // Идентификатор зоны для хранения в retain
             let order_id = format!("{order}x");
-            // Скорость старения процесса
             let retained: Retained = retain.get(&order_id).unwrap_or(Retained::default());
             // Полуширина захвата в долях порядка (Для плавающих режимов ±0.05..±0.1 порядка).
             let half_width = 0.05;
-            KalmanFilter::new(&parent, &order_id, q, 0.01, retained, retain.clone(),
+            KalmanFilter::new(&parent, &order_id, q_time, saving_threshold, history_hold_s,
+                sigma_min_rel, default_dt_sec, retained, retain.clone(),
                 OrderZone::new(Order(order), half_width, 3, n_fft, samples_per_rev),
                 ShortSigma::new(
-                    window, 
+                    window_sec,
                     retained.x_hat,
                 ),
             )
@@ -111,6 +120,7 @@ impl ImbContext {
             total_phase: Phase(0.0),
             fft_buff: MirroredBuffer::new(n_fft),
             fft_window: Vec::with_capacity(n_fft),
+            fft_updated: false,
             filters,
             features: vec![],
             results: vec![],
@@ -123,6 +133,7 @@ impl ImbContext {
     pub fn update(&mut self, frame: Arc<Frame<f64>>) {
         self.frame = frame;
         self.features = vec![];
+        self.fft_updated = false;
         self.err = None;
     }
     /// ### Устанавливает ошибку в контекст.
@@ -168,6 +179,7 @@ impl Default for ImbContext {
             total_phase: Default::default(),
             fft_buff: MirroredBuffer::new(0),
             fft_window: Default::default(),
+            fft_updated: false,
             filters: Default::default(),
             features: Default::default(),
             results: Default::default(),

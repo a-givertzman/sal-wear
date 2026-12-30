@@ -45,6 +45,11 @@ where
         if ctx.is_err() {
             return ctx.pass_err(&self.dbg, "eval");
         }
+        if ctx.features.is_empty() {
+            // Кадр без обновлённого FFT-окна (OrderFeatureFilter пропустил его) —
+            // диагностировать нечего, повторный анализ пустого среза бессмысленен.
+            return ctx;
+        }
         let values: Vec<(Order, Rms<f64>)> = ctx.features.iter()
             .map(|r| (r.order, r.rms))
             .collect();

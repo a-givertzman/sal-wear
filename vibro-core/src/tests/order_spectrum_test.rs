@@ -70,7 +70,7 @@ fn order_spectrum_test () {
     let mut results: Vec<Vec<_>> = freqs.iter().map(|_| vec![]).collect();
     let n_fft = 4096 * 4;
     let retain = Arc::new(Retain::mock(&dbg, []));
-    let mut ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.fft_turns(), conf.adc.chunk_size, retain);
+    let mut ctx = ImbContext::new(&dbg, conf.analysis.samples_per_rev(), conf.analysis.fft_turns(), conf.adc.chunk_size, retain, &conf.analysis.kalman);
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(n_fft);
     let mut buffer = FftBuffer::new(n_fft, 1024);

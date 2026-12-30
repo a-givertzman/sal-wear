@@ -4,7 +4,7 @@ use crate::{Eval, ImbContext, Phase};
 
 /// ### Фильтрует целевые кратности частот вращения (0.5x..3x RPM).
 ///
-/// Выявление усточивого изменения гармоник углового домена
+/// Выявление устойчивого изменения гармоник углового домена
 ///
 /// [Подробнее о выявлении дефектов](../../../design/order-feature-filter.md)
 pub struct OrderFeatureFilter<Child> {
@@ -48,9 +48,23 @@ where
         if ctx.is_err() {
             return ctx.pass_err(&self.dbg, "eval");
         }
+        if !ctx.fft_updated {
+            // FFT-окно не обновилось с прошлого прохода (кадры АЦП идут каждые
+            // 1.6 мс, а окно закрывается раз в 128 оборотов) — обрабатывать нечего.
+            // Повторная обработка того же спектра искажала бы dt-нормировку
+            // (dt ≈ 1.6 мс вместо 1.28…12.8 с) и многократно учитывала бы
+            // одно и то же измерение.
+            return ctx;
+        }
+        ctx.fft_updated = false;
         let start_phase = self.start_phase(ctx.total_phase);
+        // Метка времени АЦП-кадра, unix-секунды, дробные. FFT-окно закрывается
+        // по оборотам вала, поэтому реальный шаг между вызовами filter.eval
+        // плавает (1.28…12.8 с): dt, окна ShortSigma и выдержка history
+        // считаются по этой метке, а не по номиналу и не по Utc::now().
+        let now_ts = ctx.frame.ts.timestamp_millis() as f64 / 1000.0;
         for filter in ctx.filters.iter() {
-            if let Some(rms) = filter.eval(&ctx.fft_window) {
+            if let Some(rms) = filter.eval(&ctx.fft_window, now_ts) {
                 let ix = filter.order_index();
                 let fft_val = ctx.fft_window[ix];
                 let local_phase = f64::atan2(fft_val.im as f64, fft_val.re as f64);
