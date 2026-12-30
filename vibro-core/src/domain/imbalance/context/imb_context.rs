@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use crate::{DiagFeatures, DiagnosticResult, Order, OrderZone, Phase, Retain, Retained, Rpm, ShortSigma, num_complex::Complex};
+use crate::{DiagFeatures, DiagnosticResult, KalmanConf, Order, OrderZone, Phase, Retain, Retained, Rpm, ShortSigma, num_complex::Complex};
 use sal_core::error::Error;
 use crate::{Frame, KalmanFilter, LowPassSignalCtx, MirroredBuffer};
 
@@ -52,36 +52,23 @@ impl ImbContext {
     /// - `n_fft` - Размер буфера FFT (из конфига).
     /// - `chunk_size` - размер пакета данных, поступающего из АЦП за один раз.
     /// - `retain` - Инструмент хранения пар Key-Value на диске.
-    pub fn new(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>) -> Self {
+    /// - `kalman` - Параметры банка фильтров Калмана (секция `kalman:` конфига).
+    pub fn new(parent: impl AsRef<str>, samples_per_rev: usize, n_fft: usize, chunk_size: usize, retain: Arc<Retain>, kalman: &KalmanConf) -> Self {
         // TODO: Исправить размер, он должен быть равен предполагаемому количеству углов исходя из размера входной выборки и максимальных оборотов
         let capacity = n_fft;
         log::debug!("{}.new | n_fft: {n_fft}", crate::me::<Self>());
         let filters = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0].map(|order| {
             // Идентификатор зоны для хранения в retain
             let order_id = format!("{order}x");
-            // Скорость старения процесса за 1 секунду.
-            // Эквивалент прежнего q = 1e-7/измерение при номинальном шаге t_step ≈ 4.65 с
-            // (128 оборотов при 1650 RPM). Пересчёт: q_time = q / t_step.
-            // Поведение фильтра совпадает со старым на 1650 RPM и становится
-            // одинаковым в секундах на любых оборотах.
-            let t_step_nom = 4.65;
-            let q_time = 1e-7 / t_step_nom;
-            // Порог history и дельта-записи на диск: 2.0%
-            let saving_threshold = 0.02;
-            // Пол измерения σ_eff = max(ShortSigma, σ_min): σ_min = 0.5% от RMS
-            let sigma_min_rel = 0.005;
-            // Выдержка подтверждения тренда перед публикацией в history (секунды).
-            // 3 суток: случайный всплеск/переходный процесс не должен попадать в history.
-            // Строгое сравнение в фильтре: ступенька ровно 3 суток ещё не подтверждена
-            let history_hold_s = 3.0 * 24.0 * 3600.0;
             let retained: Retained = retain.get(&order_id).unwrap_or(Retained::default());
             // Полуширина захвата в долях порядка (Для плавающих режимов ±0.05..±0.1 порядка).
             let half_width = 0.05;
-            KalmanFilter::new(parent.as_ref(), &order_id, q_time, saving_threshold, history_hold_s,
-                sigma_min_rel, t_step_nom, retained, retain.clone(),
+            KalmanFilter::new(parent.as_ref(), &order_id,
+                kalman.q_time, kalman.saving_threshold, kalman.history_hold_s,
+                kalman.sigma_min_rel, kalman.default_dt_sec, retained, retain.clone(),
                 OrderZone::new(Order(order), half_width, 3, n_fft, samples_per_rev),
                 ShortSigma::new(
-                    10.0 * t_step_nom, // эквивалент старых 10 измерений, окно в секундах
+                    kalman.window_sec,
                     retained.x_hat,
                 ),
             )

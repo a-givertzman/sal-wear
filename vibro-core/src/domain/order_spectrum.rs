@@ -60,6 +60,9 @@ impl<Child> Eval<ImbContext, ImbContext> for OrderSpectrum<Child>
 where
     Child: Eval<ImbContext, ImbContext> + Send + 'static {
     //
+    /// При закрытии FFT-окна обновляет `ctx.fft_window` и выставляет `ctx.fft_updated` —
+    /// признак для OrderFeatureFilter, что спектр готов к обработке фильтрами Калмана
+    /// (см. `ImbContext::fft_updated`). На кадрах без признака фильтры не вызываются.
     #[inline]
     fn eval(&self, ctx: ImbContext) -> ImbContext {
         let mut ctx = self.child.eval(ctx);

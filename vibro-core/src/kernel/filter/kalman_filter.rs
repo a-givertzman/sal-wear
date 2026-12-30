@@ -16,21 +16,25 @@ pub struct Retained {
     pub p: f64,
     /// Unix-timestamp момента последнего сохранения (для ведения долгосрочных трендов).
     pub ts: u64,
+    /// Последнее опубликованное в history значение — опора триггера выдержки.
+    /// Отдельно от x_hat: дельта-запись на диск и публикация разведены.
+    /// NaN — публикаций ещё не было (значение по умолчанию для старых файлов).
+    #[serde(default = "Retained::nan")]
+    pub history_baseline: f64,
+    /// Момент взлёта тренда над порогом (unix-секунды, дробные), начало выдержки.
+    /// NaN — выдержка не активна. Сохранение не даёт рестарту отодвинуть
+    /// почти подтверждённый тренд ещё на history_hold_s секунд.
+    #[serde(default = "Retained::nan")]
+    pub since_when_above: f64,
 }
 impl Retained {
-    /// Создает `Retained` с текущей меткой времени
-    /// - `x_hat` - Чистая (отфильтрованная) оценка энергии диагностической зоны на текущий момент.
-    /// - `p` - Внутренняя ошибка/неопределенность фильтра (ковариация ошибки оценки).
-    pub fn new(x_hat: f64, p: f64) -> Self {
-        let ts = chrono::Utc::now().timestamp().max(0) as u64;
-        Self { x_hat, p, ts }
-    }
+    fn nan() -> f64 { f64::NAN }
 }
 impl Default for Retained {
     /// Создает `Retained` с текущей меткой времени
     fn default() -> Self {
         let ts = chrono::Utc::now().timestamp().max(0) as u64;
-        Self { x_hat: f64::NAN, p: f64::NAN, ts }
+        Self { x_hat: f64::NAN, p: f64::NAN, ts, history_baseline: f64::NAN, since_when_above: f64::NAN }
     }
 }
 
@@ -88,8 +92,9 @@ impl Default for Retained {
 /// публикация), а не от последней дельта-записи на диск: дельта-запись идёт сразу
 /// при пересечении порога и без отдельной опоры выдержка сгорала бы на каждом шаге.
 /// Дельта-запись на диск выдержки НЕ требует: стейт Калмана пишется на каждое
-/// значимое изменение, чтобы не потеряться при рестарте. `since_when_above` в `Retained`
-/// не сохраняется: после рестарта начатая выдержка начинается заново.
+/// значимое изменение, чтобы не потеряться при рестарте. `history_baseline` и
+/// `since_when_above` сохраняются в `Retained` вместе со стейтом: рестарт продолжает
+/// начатую выдержку, а не отодвигает почти подтверждённый тренд ещё на history_hold_s.
 /// Устойчивость тренда проверяется как `|x − baseline| / max(|x|, |baseline|)`.
 ///
 /// #### Контракт `eval`
@@ -98,8 +103,9 @@ impl Default for Retained {
 /// Запись в `Retain` от результата не зависит и выполняется по своему порогу.
 ///
 /// #### Поведение при аномалиях времени
-/// `dt ≤ 0` (сбой потока, скачок часов назад) клампится до 1 мс. `now_ts = 0` на
-/// первом вызове — допустим, первый `dt` считается по `default_dt_sec`. При
+/// `dt ≤ 0` (сбой потока, скачок часов назад) клампится до 1 мс. `now_ts = 0` —
+/// валидная метка времени (маркер первого вызова — NaN, не 0.0), первый `dt`
+/// считается по `default_dt_sec`. При
 /// `q_time = 0` и нулевой `σ_eff` знаменатель коэффициента Калмана вырождается
 /// в ноль — `gain` принудительно 0, состояние остаётся конечным.
 ///
@@ -146,12 +152,14 @@ pub struct KalmanFilter {
     /// относительно него проверяется, держится ли тренд выше порога всё время выдержки.
     /// Не совпадает с `last_saved_x_hat` (дельта-запись на диск идёт без выдержки).
     history_baseline: AtomicF64,
-    /// Метка времени последнего вызова eval (unix-секунды, дробные). 0.0 — еще не было вызовов.
+    /// Метка времени последнего вызова eval (unix-секунды, дробные).
+    /// NaN — вызовов ещё не было (0.0 — валидная метка, маркером не является).
     last_ts: AtomicF64,
     /// Метка времени (unix-секунды) момента, когда тренд впервые превысил saving_threshold
-    /// относительно history_baseline. 0.0 — сейчас тренд ниже порога (или выдержка ещё
-    /// не начиналась). По истечении history_hold_s секунд от этой метки тренд публикуется.
-    /// В Retained не сохраняется: после рестарта выдержка начинается заново.
+    /// относительно history_baseline. NaN — сейчас тренд ниже порога (или выдержка
+    /// ещё не начиналась). По истечении history_hold_s секунд от этой метки тренд
+    /// публикуется. Сохраняется в Retained: рестарт продолжает начатую выдержку,
+    /// а не начинает её заново.
     since_when_above: AtomicF64,
     // Канал отправки обновлений в поток долгосрочной записи
     retain: Arc<Retain>,
@@ -221,9 +229,13 @@ impl KalmanFilter {
             x_hat: AtomicF64::new(retained.x_hat),
             p: AtomicF64::new(retained.p),  // на старте должно быть NAN, тогда начальным значением будет первая RMS
             last_saved_x_hat: AtomicF64::new(retained.x_hat),
-            history_baseline: AtomicF64::new(retained.x_hat),
-            last_ts: AtomicF64::new(0.0),
-            since_when_above: AtomicF64::new(0.0),
+            history_baseline: AtomicF64::new(
+                // Старые файлы без поля: опора — последнее сохранённое значение
+                // (прежнее поведение при рестарте).
+                if retained.history_baseline.is_finite() { retained.history_baseline } else { retained.x_hat }
+            ),
+            last_ts: AtomicF64::new(f64::NAN),
+            since_when_above: AtomicF64::new(retained.since_when_above),
             retain,
             value,
             sigma,
@@ -233,13 +245,27 @@ impl KalmanFilter {
     /// Реальное время в секундах с прошлого вызова (по меткам времени, не по номиналу).
     /// При плавающих оборотах номинал врать не может — окна FFT закрываются по оборотам.
     /// Первый вызов после старта считается по номинальному шагу: стоянка системы между
-    /// перезапусками не должна раздувать неопределенность p.
+    /// перезапусками не должна раздувать неопределенность p. Маркер «не было вызовов»
+    /// — NaN, потому что 0.0 — валидная метка времени.
     /// dt.max(1e-3) — защита от нулевого/отрицательного шага (сбой потока, скачок часов назад).
     #[inline]
     fn dt(&self, now_ts: f64) -> f64 {
         let last = self.last_ts.load();
         self.last_ts.store(now_ts);
-        if last <= 0.0 { self.default_dt_sec } else { (now_ts - last).max(1e-3) }
+        if last.is_finite() { (now_ts - last).max(1e-3) } else { self.default_dt_sec }
+    }
+    /// Отправляет состояние фильтра в Retain. history_baseline и since_when_above
+    /// снимаются с атомиков ПОСЛЕ их обновления: дельта-запись не должна затирать
+    /// начатую выдержку, иначе рестарт отодвинул бы почти подтверждённый тренд
+    /// ещё на history_hold_s секунд.
+    fn retain_state(&self, x_hat: f64, p: f64, now_ts: f64) {
+        let state = Retained {
+            x_hat, p,
+            ts: now_ts.max(0.0) as u64,
+            history_baseline: self.history_baseline.load(),
+            since_when_above: self.since_when_above.load(),
+        };
+        let _ = self.retain.store(&self.order_id, state);
     }
     /// Возвращает индекс целевого порядка (например, 1.0x => 128, 3.0x => 256, BFSI => 1204...)
     pub fn order_index(&self) -> usize {
@@ -265,6 +291,12 @@ impl KalmanFilter {
     #[inline]
     pub fn eval(&self, orders: &[Complex<f32>], now_ts: f64) -> Option<Rms<f64>> {
         let x = self.value.integrate(orders).value();
+        // NaN/±Inf на входе (битый спектр): не обновляем состояние и не публикуем.
+        // Без этой проверки hold_change = NaN проходил бы по ветке «триггер активен»
+        // и при history_hold_s = 0 в history уходил Some(Rms(NaN)).
+        if !x.is_finite() {
+            return None;
+        }
         // Реальное время с прошлого вызова по меткам времени
         let dt = self.dt(now_ts);
         // Текущая краткосрочная дисперсия (окно в секундах, beta пересчитывается из dt)
@@ -274,7 +306,9 @@ impl KalmanFilter {
         let old_x_hat = self.x_hat.load();
         let pred_x_hat = if old_x_hat.is_finite() { old_x_hat } else { x };
         let old_p = self.p.load();
-        let old_p = if old_p.is_finite() { old_p } else { sigma_eff.powi(2) };
+        // max(0.0) — защита от отрицательного p из повреждённого retain-файла:
+        // иначе pred_p < 0, gain < 0 и фильтр начинает расходиться.
+        let old_p = if old_p.is_finite() { old_p.max(0.0) } else { sigma_eff.powi(2) };
         // 1. ЭТАП ПРОГНОЗА (моделирование шага времени)
         // Предполагаем, что износ равен предыдущему, но неопределенность модели (p)
         // возрастает на величину старения за реально прошедшее время: q_time·dt.
@@ -297,7 +331,7 @@ impl KalmanFilter {
         let last_saved = self.last_saved_x_hat.load();
         let last_saved = if !last_saved.is_finite() {
             self.last_saved_x_hat.store(new_x_hat);
-            let _ = self.retain.store(&self.order_id, Retained::new(new_x_hat, new_p));
+            self.retain_state(new_x_hat, new_p, now_ts);
             new_x_hat
         } else {
             last_saved
@@ -315,7 +349,7 @@ impl KalmanFilter {
         if relative_change >= self.saving_threshold {
             self.last_saved_x_hat.store(new_x_hat);
             // Отправляем в канал без блокировки текущего потока обработки спектра.
-            let _ = self.retain.store(&self.order_id, Retained::new(new_x_hat, new_p));
+            self.retain_state(new_x_hat, new_p, now_ts);
         }
         // 5. ПУБЛИКАЦИЯ В HISTORY (триггер + выдержка в секундах реального времени)
         // Триггер считается от history_baseline (последняя ПУБЛИКАЦИЯ), а не от
@@ -337,19 +371,22 @@ impl KalmanFilter {
         if hold_change < self.saving_threshold {
             // Тренд вернулся под порог — начатая выдержка сгорает, следующий взлёт
             // начнёт счёт времени заново.
-            self.since_when_above.store(0.0);
+            self.since_when_above.store(f64::NAN);
             return None;
         }
         // Триггер активен. Фиксируем момент взлёта, только если выдержка ещё не начата:
         // безусловная перезапись now_ts на каждом шаге обнуляла бы накопленное время.
-        if self.since_when_above.load() <= 0.0 {
+        if !self.since_when_above.load().is_finite() {
             self.since_when_above.store(now_ts);
         }
         // history_hold_s == 0.0 — выдержка отключена (публикация сразу при триггере).
         // Строгое >: ступенька длительностью ровно history_hold_s ещё не подтверждена.
         if self.history_hold_s == 0.0 || now_ts - self.since_when_above.load() > self.history_hold_s {
-            self.since_when_above.store(0.0); // выдержка истрачена — сброс для следующего взлёта
+            self.since_when_above.store(f64::NAN); // выдержка истрачена — сброс для следующего взлёта
             self.history_baseline.store(new_x_hat);
+            // Публикация — значимое событие: сохраняем состояние целиком,
+            // чтобы рестарт продолжил с подтверждённого тренда.
+            self.retain_state(new_x_hat, new_p, now_ts);
             log::debug!("{}.eval | Order {}, {new_x_hat}", self.dbg, self.order_id);
             Some(Rms(new_x_hat))
         } else {
@@ -358,7 +395,7 @@ impl KalmanFilter {
         }
     }
 }
-
+//
 //
 #[cfg(test)]
 mod tests {
@@ -410,7 +447,7 @@ mod tests {
     fn dt_scales_process_noise() {
         // retained.p около равновесного и σ_eff² = 1 (sigma_min_rel = 0.01 от x = 100)
         // доминирует над p → gain ≈ 0, новое p ≈ pred_p = p + q_time·dt
-        let retained = Retained { x_hat: 100.0, p: 1e-4, ts: 0 };
+        let retained = Retained { x_hat: 100.0, p: 1e-4, ts: 0, history_baseline: f64::NAN, since_when_above: f64::NAN };
         let q_time = 1e-8;
         let f1 = filter_with_retained(q_time, 0.5, 0.0, 0.01, 1.0, retained);
         f1.eval(&spectrum(100.0), 1000.0);
@@ -421,6 +458,9 @@ mod tests {
         f2.eval(&spectrum(100.0), 1002.0); // dt = 2 с
         let p2 = f2.p.load();
         let extra = p2 - p1;
+        // Допуск 1% подобран под константы теста (gain ≈ 0, p ≈ pred_p): теоретически
+        // extra = q_time·(1 − 2·p₀) при данных q и σ_eff². Ловит ошибки масштабирования
+        // dt, а не точность f64; при смене констант теста допуск пересмотреть.
         assert!(
             (extra - q_time).abs() < q_time * 0.01,
             "прирост p за лишнюю секунду dt: {extra}, ожидалось q_time = {q_time}"
@@ -438,42 +478,70 @@ mod tests {
         let pubs_late = run(&f, 43_200.0 + 0.9 * 86_400.0, 43_200.0 + 1.3 * 86_400.0, DT_NOM, &step_amp);
         assert_eq!(pubs_late.len(), 1, "ожидалась ровно одна публикация после выдержки: {pubs_late:?}");
     }
+    /// Выдержка history как в imb_context (ТЗ: ступенька 3 суток не попадает).
+    /// 3 суток + запас 12 ч: фильтр реагирует на ступеньку с лагом (~1.1 ч до
+    /// пересечения порога + ~1.8 ч хвоста возврата), суммарно активный триггер
+    /// ≈ 72.8 ч — больше сырых 72 ч. Подтверждено тестом
+    /// `step_3_days_with_3_days_hold_publishes` ниже.
+    const HOLD_S: f64 = 3.5 * 24.0 * 3600.0;
+    /// Прогрев перед ступенькой: baseline фильтра должен установиться на 100.
+    /// Без прогрева ступенька сольётся с первичной инициализацией (baseline = NaN
+    /// на первом вызове) и тест проверял бы не сценарий ТЗ.
+    const WARMUP_S: f64 = 10.0 * 24.0 * 3600.0;
     /// ТЗ v2.0 разд. 7: ступенька 3 дня — не должна попасть в history.
+    /// Честный сценарий: прогрев на 100, ступенька +5% ровно 3 суток, возврат на 100.
     #[test]
     fn step_3_days_not_in_history() {
-        let hold = 3.0 * 24.0 * 3600.0;
-        let f = filter(Q_TIME, THRESHOLD, hold, SIGMA_MIN_REL, DT_NOM);
-        // ступенька +5% ровно 3 суток
-        let step_end = hold;
-        let amp = |t: f64| if t < step_end { 105.0 } else { 100.0 };
+        let f = filter(Q_TIME, THRESHOLD, HOLD_S, SIGMA_MIN_REL, DT_NOM);
+        let step_end = WARMUP_S + 3.0 * 24.0 * 3600.0;
+        let amp = move |t: f64| if t < WARMUP_S { 100.0 } else if t < step_end { 105.0 } else { 100.0 };
         let pubs = run(&f, 0.0, step_end + 24.0 * 3600.0, DT_NOM, &amp);
         assert!(pubs.is_empty(), "ступенька 3 дня попала в history: {pubs:?}");
     }
     /// ТЗ v2.0 разд. 7: ступенька 1 день — не должна попасть в history.
+    /// Сценарий как в step_3_days_not_in_history, длительность ступеньки 24 ч.
     #[test]
     fn step_1_day_not_in_history() {
-        let f = filter(Q_TIME, THRESHOLD, 3.0 * 24.0 * 3600.0, SIGMA_MIN_REL, DT_NOM);
-        let step_end = 24.0 * 3600.0;
-        let amp = |t: f64| if t < step_end { 105.0 } else { 100.0 };
+        let f = filter(Q_TIME, THRESHOLD, HOLD_S, SIGMA_MIN_REL, DT_NOM);
+        let step_end = WARMUP_S + 24.0 * 3600.0;
+        let amp = move |t: f64| if t < WARMUP_S { 100.0 } else if t < step_end { 105.0 } else { 100.0 };
         let pubs = run(&f, 0.0, step_end + 24.0 * 3600.0, DT_NOM, &amp);
         assert!(pubs.is_empty(), "ступенька 1 день попала в history: {pubs:?}");
     }
+    /// Свидетельство необходимости запаса в HOLD_S: при выдержке ровно 3 суток
+    /// честная ступенька 3 суток ПУБЛИКУЕТСЯ — лаг пересечения порога и хвост
+    /// возврата растягивают активный триггер до ~73 ч. Если этот тест упал
+    /// (фильтр стал заметно быстрее или медленнее), запас 12 ч в HOLD_S
+    /// нужно пересмотреть по новой динамике.
+    #[test]
+    fn step_3_days_with_3_days_hold_publishes() {
+        let hold = 3.0 * 24.0 * 3600.0;
+        let f = filter(Q_TIME, THRESHOLD, hold, SIGMA_MIN_REL, DT_NOM);
+        let step_end = WARMUP_S + hold;
+        let amp = move |t: f64| if t < WARMUP_S { 100.0 } else if t < step_end { 105.0 } else { 100.0 };
+        // ступенька + 6 ч после снятия: публикация ожидается на ~73.2 ч после начала
+        let pubs = run(&f, 0.0, step_end + 6.0 * 3600.0, DT_NOM, &amp);
+        assert!(
+            !pubs.is_empty(),
+            "ступенька 3 суток при hold = 3 суток не опубликовалась — запас в HOLD_S не обоснован"
+        );
+    }
     /// ТЗ v2.0 разд. 7: рампа 1.5% за 7 дней — должна попасть в history.
     /// Скорость рампы сохраняется, пока суммарный рост не перекроет порог 2%
-    /// и выдержку 3 суток: пересечение +2% на ~9.3 сутках, публикация на ~12.4.
+    /// и выдержку 3.5 суток: пересечение +2% на ~9.3 сутках, публикация на ~12.9.
     #[test]
     fn ramp_1_5_percent_7_days_in_history() {
         let rate = 0.015 / (7.0 * 24.0 * 3600.0); // 1/с
-        let f = filter(Q_TIME, THRESHOLD, 3.0 * 24.0 * 3600.0, SIGMA_MIN_REL, DT_NOM);
+        let f = filter(Q_TIME, THRESHOLD, HOLD_S, SIGMA_MIN_REL, DT_NOM);
         let amp = |t: f64| 100.0 * (1.0 + rate * t);
         let total = 15.0 * 24.0 * 3600.0;
         let pubs = run(&f, 0.0, total, DT_NOM, &amp);
         assert_eq!(pubs.len(), 1, "рампа 1.5%/7 дней: ожидалась одна публикация: {pubs:?}");
         let t_cross = 0.02 / rate;
         assert!(
-            pubs[0].0 > t_cross + 3.0 * 24.0 * 3600.0 - 3600.0,
+            pubs[0].0 > t_cross + HOLD_S - 3600.0,
             "публикация раньше выдержки: t_pub={}, пересечение+выдержка≈{}",
-            pubs[0].0, t_cross + 3.0 * 24.0 * 3600.0
+            pubs[0].0, t_cross + HOLD_S
         );
     }
     /// ТЗ v2.0 разд. 7: независимость от оборотов — 6000 RPM (dt = 1.28 с) и
@@ -482,7 +550,7 @@ mod tests {
     fn independent_of_rpm() {
         let rate = 0.015 / (7.0 * 24.0 * 3600.0);
         let run_rpm = |dt: f64| {
-            let f = filter(Q_TIME, THRESHOLD, 3.0 * 24.0 * 3600.0, SIGMA_MIN_REL, dt);
+            let f = filter(Q_TIME, THRESHOLD, HOLD_S, SIGMA_MIN_REL, dt);
             let amp = |t: f64| 100.0 * (1.0 + rate * t);
             run(&f, 0.0, 15.0 * 24.0 * 3600.0, dt, &amp)
         };
@@ -510,6 +578,86 @@ mod tests {
             f.eval(&spectrum(100.0), 1000.0 + i as f64 * DT_NOM);
         }
         assert!(f.x_hat.load().is_finite() && f.p.load().is_finite());
+    }
+    /// NaN на входе не должен попадать в публикацию history и портить состояние:
+    /// при history_hold_s = 0 битое измерение опубликовалось бы как Some(Rms(NaN)),
+    /// а baseline превратился бы в NaN.
+    #[test]
+    fn nan_input_no_publication() {
+        let f = filter(Q_TIME, THRESHOLD, 0.0, SIGMA_MIN_REL, DT_NOM); // hold = 0
+        // прогрев: baseline установился на 100
+        run(&f, 0.0, 3600.0, DT_NOM, &|_| 100.0);
+        // NaN на входе: публикации нет, состояние конечно
+        let t_nan = 3600.0;
+        assert!(f.eval(&spectrum(f64::NAN), t_nan).is_none());
+        assert!(f.x_hat.load().is_finite(), "x_hat после NaN: {}", f.x_hat.load());
+        assert!(f.p.load().is_finite(), "p после NaN: {}", f.p.load());
+        // честная ступенька после NaN публикуется, все значения конечны
+        // (baseline не тронут битым измерением)
+        let pubs = run(&f, t_nan + DT_NOM, t_nan + 8.0 * 3600.0, DT_NOM, &|_| 105.0);
+        assert!(!pubs.is_empty(), "публикаций после NaN нет: {pubs:?}");
+        assert!(
+            pubs.iter().all(|(_, v)| v.is_finite()),
+            "нефинитное значение в публикациях: {pubs:?}"
+        );
+    }
+    /// now_ts = 0 — валидная метка: второй вызов должен получить реальный dt,
+    /// а не default_dt_sec второй раз подряд (маркер первого вызова — NaN, не 0.0).
+    #[test]
+    fn zero_timestamp_second_dt_is_real() {
+        let retained = Retained { x_hat: 100.0, p: 1e-4, ts: 0, history_baseline: f64::NAN, since_when_above: f64::NAN };
+        let q = 1e-8;
+        // фильтр с gain ≈ 0 (см. dt_scales_process_noise): p растёт по q_time·dt
+        let f_far = filter_with_retained(q, 0.5, 0.0, 0.01, 1.0, retained);
+        f_far.eval(&spectrum(100.0), 0.0); // первый вызов: dt = default_dt_sec = 1 с
+        f_far.eval(&spectrum(100.0), 10.0); // второй: dt = 10 с
+        let p_far = f_far.p.load();
+        let f_near = filter_with_retained(q, 0.5, 0.0, 0.01, 1.0, retained);
+        f_near.eval(&spectrum(100.0), 0.0);
+        f_near.eval(&spectrum(100.0), 2.0); // второй: dt = 2 с
+        let p_near = f_near.p.load();
+        let extra = p_far - p_near;
+        assert!(
+            (extra - q * 8.0).abs() < q * 8.0 * 0.05,
+            "второй dt при now_ts = 0 не реальный: прирост {extra}, ожидалось q·8 = {}",
+            q * 8.0
+        );
+    }
+    /// Отрицательный p из повреждённого retain-файла клампится в ноль:
+    /// фильтр остаётся конечным и не расходится.
+    #[test]
+    fn negative_retained_p_is_clamped() {
+        let retained = Retained { x_hat: 100.0, p: -1.0, ts: 0, history_baseline: f64::NAN, since_when_above: f64::NAN };
+        let f = filter_with_retained(Q_TIME, THRESHOLD, 0.0, SIGMA_MIN_REL, DT_NOM, retained);
+        f.eval(&spectrum(100.0), 1000.0);
+        assert!(f.p.load().is_finite() && f.p.load() >= 0.0, "p: {}", f.p.load());
+        assert!(f.x_hat.load().is_finite(), "x_hat: {}", f.x_hat.load());
+    }
+    /// Рестарт не сбрасывает начатую выдержку: history_baseline и since_when_above
+    /// сохраняются в Retained и восстанавливаются в конструкторе — иначе рестарт
+    /// за 1 ч до публикации отодвигал бы её ещё на 3.5 суток.
+    #[test]
+    fn restart_keeps_history_hold() {
+        let hold = HOLD_S;
+        let f1 = filter(Q_TIME, THRESHOLD, hold, SIGMA_MIN_REL, DT_NOM);
+        // прогрев + ступенька; останавливаемся за 2 ч до истечения выдержки
+        let step_at = 24.0 * 3600.0;
+        let t1 = step_at + hold - 2.0 * 3600.0;
+        let amp = move |t: f64| if t < step_at { 100.0 } else { 105.0 };
+        let pubs1 = run(&f1, 0.0, t1, DT_NOM, &amp);
+        assert!(pubs1.is_empty(), "публикация до рестарта: {pubs1:?}");
+        // рестарт: новый фильтр из сохранённого состояния
+        let saved = Retained {
+            x_hat: f1.x_hat.load(),
+            p: f1.p.load(),
+            ts: 0,
+            history_baseline: f1.history_baseline.load(),
+            since_when_above: f1.since_when_above.load(),
+        };
+        assert!(saved.since_when_above.is_finite(), "выдержка не началась к моменту рестарта");
+        let f2 = filter_with_retained(Q_TIME, THRESHOLD, hold, SIGMA_MIN_REL, DT_NOM, saved);
+        let pubs2 = run(&f2, t1, t1 + 5.0 * 3600.0, DT_NOM, &amp);
+        assert_eq!(pubs2.len(), 1, "после рестарта выдержка началась заново: {pubs2:?}");
     }
     /// Скачок часов назад: dt клампится, состояние остаётся конечным.
     #[test]

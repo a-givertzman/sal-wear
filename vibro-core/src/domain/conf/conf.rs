@@ -22,7 +22,10 @@ pub struct AnalysisConf {
     pub bands: BandsConf,
     /// Параметры определения RPM и фазы вала
     #[serde(default)]
-    pub rpm_detection: RpmDetectionConf
+    pub rpm_detection: RpmDetectionConf,
+    /// Параметры банка фильтров Калмана долгосрочных трендов порядков
+    #[serde(default)]
+    pub kalman: KalmanConf,
 }
 impl AnalysisConf {
     /// ### Плотность угловой дискретизации (сэмплов на оборот).
@@ -144,6 +147,51 @@ pub struct OrderTrackingConf {
     /// Согласно теореме Найквиста-Котельникова, должен быть как минимум в 2 раза
     /// (на практике с учетом спада фильтра — в 2.56 раза) больше, чем `max_order`.
     samples_per_rev: Option<usize>,
+}
+
+/// ### Параметры банка фильтров Калмана долгосрочных трендов порядков.
+/// Все величины нормированы по времени (секунды), а не по числу измерений:
+/// FFT-окна закрываются по оборотам вала, поэтому шаг измерений плавает
+/// (1.28…12.8 с между 6000 и 600 RPM), а поведение фильтра должно быть
+/// одинаковым в секундах на любых оборотах.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct KalmanConf {
+    /// Скорость естественного старения процесса за 1 секунду, [RMS²/с].
+    /// pred_p = p + q_time·dt. Эквивалент прежнего q = 1e-7/измерение при номинальном
+    /// шаге 4.65 с (128 оборотов при 1650 RPM): q_time = q / t_step.
+    pub q_time: f64,
+    /// Минимальное СКО измерения в долях от RMS: σ_min = sigma_min_rel·|z|.
+    /// Пол измерения σ_eff = max(ShortSigma, σ_min).
+    pub sigma_min_rel: f64,
+    /// Окно краткосрочной оценки σ (ShortSigma), секунды.
+    /// Должно быть в 1.5–2 раза длиннее типичного переходного процесса (пуска/выбега).
+    pub window_sec: f64,
+    /// Порог изменения тренда для дельта-записи на диск и публикации в history
+    /// (в долях).
+    pub saving_threshold: f64,
+    /// Выдержка подтверждения тренда перед публикацией в history, секунды.
+    /// ТЗ: ступенька 3 суток не должна попасть в history. Фильтр реагирует на
+    /// ступеньку не мгновенно: лаг пересечения порога (~1.1 ч) + хвост возврата
+    /// после снятия ступеньки (~1.8 ч) растягивают активный триггер до ~72.8 ч —
+    /// больше сырых 3 суток.
+    pub history_hold_s: f64,
+    /// Номинальный шаг фильтрации (секунды) для первого вызова после старта,
+    /// когда предыдущая метка времени ещё не известна. Дальше dt всегда считается
+    /// по меткам времени. Передаёт шаг FFT-окна при номинальных оборотах механизма.
+    pub default_dt_sec: f64,
+}
+impl Default for KalmanConf {
+    fn default() -> Self {
+        Self {
+            q_time: 1e-7 / 4.65,
+            sigma_min_rel: 0.005,
+            window_sec: 10.0 * 4.65,
+            saving_threshold: 0.02,
+            history_hold_s: 3.5 * 24.0 * 3600.0,
+            default_dt_sec: 4.65,
+        }
+    }
 }
 
 /// Границы частотных диапазонов для фильтрации и анализа.
@@ -290,7 +338,7 @@ mod tests {
     /// Проверяет правильность вычисления внутренних констант для FFT и ресемплинга.
     #[test]
     fn test_conf_contracts() {
-        // Допустим, samples_per_rev = 256 [cite: 341] и fft_revolutions = 32 
+        // Допустим, samples_per_rev = 256 и fft_revolutions = 32 
         let conf: AnalysisConf = serde_yaml::from_str(r#"
             order-tracking:
                 max-order: 100              # Максимальный порядок (кратность частоты вращения), до которого производится спектральный анализ.
@@ -301,10 +349,51 @@ mod tests {
                 mid-hz: ..5000
                 high-hz: 5000..10000
         "#).unwrap();
-        // Шаг угла должен вычисляться в f64 [cite: 341]
+        // Шаг угла должен вычисляться в f64
         let expected_step = 2.0 * PI / 256.0;
         assert!((conf.angular_step_rad() - expected_step).abs() < 1e-12);
-        // Буфер FFT должен математически гарантированно быть 8192 [cite: 344]
+        // Буфер FFT должен математически гарантированно быть 8192
         assert_eq!(conf.n_fft(), 8192);
+    }
+    /// Секция `kalman:`: при отсутствии в yaml применяются defaults,
+    /// при указании — значения из конфига.
+    #[test]
+    fn test_kalman_conf() {
+        let conf: AnalysisConf = serde_yaml::from_str(r#"
+            order-tracking:
+                max-order: 100
+                order-resolution: 0.01
+            bands:
+                low-order: 0.5..5.0
+                mid-hz: ..5000
+                high-hz: 5000..10000
+        "#).unwrap();
+        // Defaults без секции (совпадают с прежними захардкоженными значениями)
+        let kalman = &conf.kalman;
+        assert_eq!(kalman.q_time, 1e-7 / 4.65);
+        assert_eq!(kalman.sigma_min_rel, 0.005);
+        assert_eq!(kalman.window_sec, 10.0 * 4.65);
+        assert_eq!(kalman.saving_threshold, 0.02);
+        assert_eq!(kalman.history_hold_s, 3.5 * 24.0 * 3600.0);
+        assert_eq!(kalman.default_dt_sec, 4.65);
+        // Собственные значения из yaml
+        let conf: AnalysisConf = serde_yaml::from_str(r#"
+            order-tracking:
+                max-order: 100
+                order-resolution: 0.01
+            bands:
+                low-order: 0.5..5.0
+                mid-hz: ..5000
+                high-hz: 5000..10000
+            kalman:
+                q-time: 2.15e-8
+                sigma-min-rel: 0.005
+                window-sec: 46.5
+                saving-threshold: 0.02
+                history-hold-s: 302400.0
+                default-dt-sec: 4.65
+        "#).unwrap();
+        assert_eq!(conf.kalman.q_time, 2.15e-8);
+        assert_eq!(conf.kalman.history_hold_s, 302400.0);
     }
 }
